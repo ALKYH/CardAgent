@@ -10,7 +10,7 @@
 
 #include <FS.h>
 #include <SD.h>
-#include <SPI.h>
+#include <memory>
 #include <deque>
 #include <string>
 #include <vector>
@@ -37,11 +37,11 @@ private:
     };
 
     LGFX_Sprite canvas_ = LGFX_Sprite(&M5Cardputer.Display);
+    CardAgentUi ui_{canvas_};
     InputManager inputManager_;
     SettingsStore settingsStore_;
     TransportManager transport_;
     AppSettings settings_;
-    SPIClass sdSpi_ = SPIClass(FSPI);
 
     AppScreen screen_               = AppScreen::Splash;
     std::deque<ChatMessage> chat_;
@@ -78,6 +78,24 @@ private:
     std::vector<bool> fileEntryDir_;
     std::string filePanelTitle_     = "/";
     MarqueeText filePathMarquee_;
+    MarqueeText textViewerTitleMarquee_;
+    std::string overlayHint_;
+    uint32_t overlayHintUntilMs_    = 0;
+    std::string textViewerTitle_;
+    std::vector<std::string> textViewerLines_;
+    int textViewerScrollIndex_      = 0;
+    SmoothValue textViewerScroll_;
+    static constexpr size_t kPttSampleRate = 16000;
+    static constexpr size_t kPttChunkSamples = 240;
+    static constexpr size_t kPttMaxSeconds = 4;
+    static constexpr size_t kPttBufferSamples = kPttSampleRate * kPttMaxSeconds;
+    std::unique_ptr<int16_t[]> pttBuffer_;
+    size_t pttSamplesCaptured_      = 0;
+    bool pttActive_                 = false;
+    bool micReady_                  = false;
+    bool speakerReady_              = false;
+    bool playingIncomingAudio_      = false;
+    uint32_t lastPairingHintMs_     = 0;
 
     void createCanvas();
     void beginBootSequence();
@@ -94,12 +112,25 @@ private:
     void refreshFileEntries();
     void openSelectedFileEntry();
     void navigateToParentDirectory();
+    void openTextViewer(const std::string& path);
     void setActiveHomePanel(HomePanel panel);
     void updateHomePanelAnimations();
+    void showHomeOverlayHint(const std::string& text, uint32_t durationMs = 1800);
+    void setupAudioStack();
+    void updatePtt();
+    void beginPtt();
+    void continuePttCapture();
+    void endPttAndSend();
+    void playPttSentTone();
+    void playPttReceiveTone();
+    void playIncomingAudio();
+    void ensureMicReady();
+    void ensureSpeakerReady();
 
     void updateSplash(uint32_t now);
     void updateBootLog(uint32_t now);
     void updateTerminal(const FrameInput& input);
+    void updateTextViewer(const FrameInput& input);
     void updateSettingsMenu(const FrameInput& input);
     void updateBleSettings(const FrameInput& input);
     void updateWifiSettings(const FrameInput& input);
@@ -110,6 +141,7 @@ private:
     void drawSplash(uint32_t now);
     void drawBootLog();
     void drawTerminal();
+    void drawTextViewer(uint32_t now);
     void drawHomePanelFrame(int panelIndex, int x, int y, int w, int h, const char* title, bool active);
     void drawChatPanel(int x, int y, int w, int h);
     void drawMonitorPanel(int x, int y, int w, int h);
@@ -120,16 +152,21 @@ private:
     void drawDisplaySettings();
     void drawAboutScreen();
 
-    void drawPageFrame(const char* title, const char* hint);
+    void drawPageFrame(const char* title, const char* hint = nullptr);
     void drawStatusBar();
     void drawSelectableRow(int y, const std::string& label, const std::string& value, bool selected);
-    void drawFooterStatus();
-    void drawScrollableTextBlock(int x, int y, int w, uint32_t now, const std::string& text, uint16_t color, uint16_t bg);
+    void drawHomeOverlayHint();
+    void drawScrollableTextBlock(
+        int x,
+        int y,
+        int w,
+        uint32_t now,
+        const std::string& text,
+        const MarqueeText& marquee,
+        uint16_t color,
+        uint16_t bg);
 
-    std::string trimToCells(const std::string& text, int maxCells) const;
-    std::string trimWithOffset(const std::string& text, int startCell, int maxCells) const;
-    int utf8DisplayCells(const std::string& text) const;
-    size_t utf8CharLength(uint8_t lead) const;
+    std::string statusFooterText(const char* hint) const;
     std::string wifiAuthLabel(uint8_t authMode) const;
     const char* onOffLabel(bool enabled) const;
 };

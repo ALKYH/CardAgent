@@ -9,6 +9,7 @@ enum class AppScreen {
     Splash,
     BootLog,
     Terminal,
+    TextViewer,
     SettingsMenu,
     SettingsBle,
     SettingsWifi,
@@ -55,5 +56,7 @@ struct FrameInput {
     bool left      = false;
     bool down      = false;
     bool right     = false;
+    bool panelPrev = false;
+    bool panelNext = false;
     std::string text;
 };

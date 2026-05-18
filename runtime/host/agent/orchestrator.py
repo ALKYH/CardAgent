@@ -73,6 +73,7 @@ class AgentInvocationResult:
     raw_result: Any
     final_text: str
     trace: ExecutionTrace
+    summary_text: str = ""
 
 
 def run_task_with_mode(

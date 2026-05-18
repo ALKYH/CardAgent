@@ -1,2 +1,2 @@
-"""Bridge abstraction package placeholder for later work packages."""
+"""Bridge helpers for future BLE/USB integration work."""
 

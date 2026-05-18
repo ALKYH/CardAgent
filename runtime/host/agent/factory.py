@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import re
 from typing import Any, Callable
 
 from deepagents import FilesystemPermission, create_deep_agent
@@ -78,8 +79,14 @@ class AgentRuntime:
                 reporter=reporter,
                 approval_handler=approval_handler,
             )
+            invocation.summary_text = summarize_text(
+                invocation.final_text,
+                max_chars=self.config.response_summary_max_chars,
+            )
             session.metadata["execution"] = invocation.trace.to_dict()
+            session.metadata["response_summary"] = invocation.summary_text
             audit.metadata["execution"] = invocation.trace.to_dict()
+            audit.metadata["response_summary"] = invocation.summary_text
             audit.tool_log = invocation.trace.tool_events
             mark_session_succeeded(session, invocation.final_text)
             mark_audit_succeeded(audit, invocation.final_text, session.updated_at)
@@ -100,9 +107,15 @@ class AgentRuntime:
                     raw_result={"error": str(exc), "fallback_category": fallback.category},
                     final_text=fallback.user_message,
                     trace=trace,
+                    summary_text=summarize_text(
+                        fallback.user_message,
+                        max_chars=self.config.response_summary_max_chars,
+                    ),
                 )
                 session.metadata["execution"] = invocation.trace.to_dict()
+                session.metadata["response_summary"] = invocation.summary_text
                 audit.metadata["execution"] = invocation.trace.to_dict()
+                audit.metadata["response_summary"] = invocation.summary_text
                 mark_session_succeeded(session, invocation.final_text)
                 mark_audit_succeeded(audit, invocation.final_text, session.updated_at)
                 save_session_record(self.config, session)
@@ -199,6 +212,58 @@ def extract_result_text(result: Any) -> str:
         except TypeError:
             return str(result)
     return str(result)
+
+
+def summarize_text(text: str, max_chars: int = 50) -> str:
+    limit = max(1, max_chars)
+    normalized = normalize_summary_source(text)
+    if not normalized:
+        return ""
+
+    sentences = split_summary_sentences(normalized)
+    best = ""
+    for sentence in sentences:
+        candidate = sentence.strip()
+        if not candidate:
+            continue
+        if len(candidate) <= limit:
+            best = candidate
+            break
+
+    if not best:
+        best = sentences[0].strip() if sentences else normalized
+
+    if len(best) <= limit:
+        return best
+
+    compact = compact_summary_text(best)
+    if len(compact) <= limit:
+        return compact
+
+    trimmed = compact[:limit].rstrip()
+    return trimmed or compact[:limit]
+
+
+def normalize_summary_source(text: str) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = re.sub(r"```.*?```", " ", normalized, flags=re.DOTALL)
+    normalized = re.sub(r"`([^`]*)`", r"\1", normalized)
+    normalized = re.sub(r"^\s{0,3}(#{1,6}|\-|\*|\d+\.)\s*", "", normalized, flags=re.MULTILINE)
+    normalized = re.sub(r"\s+", " ", normalized)
+    return normalized.strip()
+
+
+def split_summary_sentences(text: str) -> list[str]:
+    parts = re.split(r"(?<=[。！？!?；;.\n])\s+", text)
+    return [part for part in parts if part.strip()]
+
+
+def compact_summary_text(text: str) -> str:
+    compact = text.strip()
+    compact = re.sub(r"\s+", " ", compact)
+    compact = re.sub(r"[：:]\s+", ":", compact)
+    compact = re.sub(r"\s*([，。！？；,.!?;])\s*", r"\1", compact)
+    return compact
 
 
 def resolve_model(config: RuntimeConfig) -> str | ChatOpenAI:

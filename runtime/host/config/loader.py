@@ -112,6 +112,11 @@ def load_runtime_config(
     ]
     command_timeout_seconds = int(raw.get("command_timeout_seconds") or 120)
     command_output_limit = int(raw.get("command_output_limit") or 12000)
+    response_summary_max_chars = int(
+        os.getenv("CARDAGENT_RESPONSE_SUMMARY_MAX_CHARS")
+        or raw.get("response_summary_max_chars")
+        or 50
+    )
 
     return RuntimeConfig(
         model=model,
@@ -129,6 +134,7 @@ def load_runtime_config(
         command_blocklist_terms=command_blocklist_terms,
         command_timeout_seconds=command_timeout_seconds,
         command_output_limit=command_output_limit,
+        response_summary_max_chars=response_summary_max_chars,
         config_path=config_path.expanduser().resolve() if config_path else None,
     )
 

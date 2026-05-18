@@ -1,0 +1,9 @@
+[console_scripts]
+cardagent = runtime.host.app.cli:main
+cardagent-ble-asr-bridge = runtime.host.bridge.ble_asr_bridge:main
+cardagent-ble-asr-sim = runtime.host.bridge.ble_speech:main
+cardagent-ble-echo = runtime.host.bridge.ble_echo:main
+cardagent-debug = runtime.host.bridge.debug_cli:main
+cardagent-groq-asr-test = runtime.host.bridge.groq_asr:main
+cardagent-groq-tts-test = runtime.host.bridge.groq_tts:main
+cardagent-runtime = runtime.host.app.cli:main

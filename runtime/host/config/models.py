@@ -24,6 +24,7 @@ class RuntimeConfig:
     command_blocklist_terms: list[str]
     command_timeout_seconds: int
     command_output_limit: int
+    response_summary_max_chars: int
     config_path: Path | None = None
 
     def to_pretty_json(self) -> str:

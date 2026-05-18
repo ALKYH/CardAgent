@@ -5,7 +5,9 @@ description = "Portable Host Runtime for CardAgent"
 readme = "docs/portable-host-runtime-prd.md"
 requires-python = ">=3.11"
 dependencies = [
+  "bleak>=0.22.0",
   "deepagents>=0.5.2",
+  "groq",
   "langchain>=0.3.0",
   "langchain-openai>=0.3.0",
   "langgraph>=0.2.0",
@@ -14,6 +16,13 @@ dependencies = [
 [project.scripts]
 cardagent-runtime = "runtime.host.app.cli:main"
 cardagent = "runtime.host.app.cli:main"
+cardagent-debug = "runtime.host.bridge.debug_cli:main"
+cardagent-ble-handshake-test = "runtime.host.bridge.ble_handshake_test:main"
+cardagent-ble-echo = "runtime.host.bridge.ble_echo:main"
+cardagent-groq-asr-test = "runtime.host.bridge.groq_asr:main"
+cardagent-groq-tts-test = "runtime.host.bridge.groq_tts:main"
+cardagent-ble-asr-sim = "runtime.host.bridge.ble_speech:main"
+cardagent-ble-asr-bridge = "runtime.host.bridge.ble_asr_bridge:main"
 
 [build-system]
 requires = ["setuptools>=68", "wheel"]

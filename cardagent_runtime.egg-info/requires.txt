@@ -1,0 +1,6 @@
+bleak>=0.22.0
+deepagents>=0.5.2
+groq
+langchain>=0.3.0
+langchain-openai>=0.3.0
+langgraph>=0.2.0

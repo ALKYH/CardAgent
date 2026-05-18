@@ -10,6 +10,7 @@
   "state_dir": "runtime/data/sessions",
   "command_timeout_seconds": 120,
   "command_output_limit": 12000,
+  "response_summary_max_chars": 50,
   "command_allowlist": [
     "python",
     "pytest",

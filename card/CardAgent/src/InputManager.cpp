@@ -61,19 +61,32 @@ bool InputManager::isRightChar(char c) const
     return c == '/' || c == '?';
 }
 
-FrameInput InputManager::capture(const Keyboard_Class::KeysState& status, AppScreen screen)
+bool InputManager::shouldUseFnPaging(AppScreen screen) const
+{
+    return screen == AppScreen::Terminal;
+}
+
+FrameInput InputManager::capture(
+    const Keyboard_Class::KeysState& status, AppScreen screen, HomePanel activePanel)
 {
     FrameInput input;
     const uint32_t now = millis();
-    const bool navMode = screen != AppScreen::Terminal;
+    const bool terminalPanelNav = screen == AppScreen::Terminal && activePanel != HomePanel::Chat;
+    const bool navMode = screen != AppScreen::Terminal || terminalPanelNav;
+    const bool fnPaging = shouldUseFnPaging(screen);
+
+    const bool rawLeft  = containsMappedChar(status.word, ",<");
+    const bool rawRight = containsMappedChar(status.word, "/?");
 
     input.menu      = consumeKey(menuTracker_, containsMappedChar(status.word, "`~"), now);
     input.confirm   = consumeKey(confirmTracker_, status.enter, now);
     input.backspace = consumeKey(backspaceTracker_, status.del, now);
     input.up        = consumeKey(upTracker_, navMode && containsMappedChar(status.word, ";:"), now);
-    input.left      = consumeKey(leftTracker_, navMode && containsMappedChar(status.word, ",<"), now);
+    input.left      = consumeKey(leftTracker_, navMode && rawLeft && !status.fn, now);
     input.down      = consumeKey(downTracker_, navMode && containsMappedChar(status.word, ".>"), now);
-    input.right     = consumeKey(rightTracker_, navMode && containsMappedChar(status.word, "/?"), now);
+    input.right     = consumeKey(rightTracker_, navMode && rawRight && !status.fn, now);
+    input.panelPrev = consumeKey(panelPrevTracker_, fnPaging && status.fn && rawLeft, now);
+    input.panelNext = consumeKey(panelNextTracker_, fnPaging && status.fn && rawRight, now);
 
     bool currentAscii[128];
     std::memset(currentAscii, 0, sizeof(currentAscii));
@@ -94,7 +107,8 @@ FrameInput InputManager::capture(const Keyboard_Class::KeysState& status, AppScr
 
         const char c = static_cast<char>(code);
         const bool reserved = isMenuChar(c) ||
-                              (navMode && (isUpChar(c) || isLeftChar(c) || isDownChar(c) || isRightChar(c)));
+                              (navMode && (isUpChar(c) || isLeftChar(c) || isDownChar(c) || isRightChar(c))) ||
+                              (fnPaging && status.fn && (isLeftChar(c) || isRightChar(c)));
         if (reserved) {
             continue;
         }
