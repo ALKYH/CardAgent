@@ -1,0 +1,26 @@
+[project]
+name = "cardagent-runtime"
+version = "0.1.0"
+description = "Portable Host Runtime for CardAgent"
+readme = "docs/portable-host-runtime-prd.md"
+requires-python = ">=3.11"
+dependencies = [
+  "deepagents>=0.5.2",
+  "langchain>=0.3.0",
+  "langchain-openai>=0.3.0",
+  "langgraph>=0.2.0",
+]
+
+[project.scripts]
+cardagent-runtime = "runtime.host.app.cli:main"
+cardagent = "runtime.host.app.cli:main"
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["runtime*"]

@@ -1,0 +1,13 @@
+{
+  "session_id": "60efeed0099143ad9546a5001f8eff52",
+  "thread_id": "e2e-new-key",
+  "prompt": "Read the docs in this workspace and summarize the current MVP scope of CardAgent runtime in concise Chinese. Do not modify files. Do not run commands unless absolutely necessary.",
+  "status": "failed",
+  "workspace_root": "E:\\Projects\\CardAgent",
+  "model": "deepseek-v4-flash",
+  "started_at": "2026-05-18T08:58:35.420475+00:00",
+  "updated_at": "2026-05-18T08:58:35.674243+00:00",
+  "result_preview": "",
+  "error": "Error code: 401 - {'error': {'message': 'Authentication Fails, Your api key: ****d0b5 is invalid', 'type': 'authentication_error', 'param': None, 'code': 'invalid_request_error'}}",
+  "metadata": {}
+}

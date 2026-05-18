@@ -1,0 +1,13 @@
+{
+  "session_id": "7997a93a46c94e749980ddee2b9beaa9",
+  "thread_id": "default",
+  "prompt": "你的文件环境",
+  "status": "completed",
+  "workspace_root": "E:\\Projects\\CardAgent",
+  "model": "gpt-5.4",
+  "started_at": "2026-05-18T09:14:50.658530+00:00",
+  "updated_at": "2026-05-18T09:15:03.829031+00:00",
+  "result_preview": "{'messages': [HumanMessage(content='你的文件环境', additional_kwargs={}, response_metadata={}), AIMessage(content='', additional_kwargs={'refusal': None}, response_metadata={'token_usage': {'completion_tokens': 18, 'prompt_tokens': 6329, 'total_tokens': 6347, 'completion_tokens_details': None, 'prompt_tokens_details': {'audio_tokens': None, 'cached_tokens': 2560}}, 'model_provider': 'openai', 'model_name': 'gpt-5.4', 'system_fingerprint': None, 'id': 'resp_00977bf81b94b777016a0ad892a05c81949608839f1c5d1020', 'finish_reason': 'tool_calls', 'logprobs': None}, id='lc_run--019e3a5d-ddf0-78e2-b96b-9152030b1f45-0', tool_calls=[{'name': 'ls', 'args': {'path': '/'}, 'id': 'call_34rbbnqPHz6Es7HGn9SEh62w', 'type': 'tool_call'}], invalid_tool_calls=[], usage_metadata={'input_tokens': 6329, 'output_tokens': 18, 'total_tokens': 6347, 'input_token_details': {'cache_read': 2560}, 'output_token_details': {}}), ToolMessage(content=\"['/AGENTS.md', '/card/', '/docs/', '/pyproject.toml', '/runtime/', '/start-cardagent.ps1']\", name='ls', tool_call_id='call_34rbbnqPHz6Es7HGn9SEh62w'), AIMessage(content='当前工作区根目录是 `/`，可见内容有：\\n\\n- `/AGENTS.md`\\n- `/card/`\\n- `/docs/`\\n- `/pyproject.toml`\\n- `/runtime/`\\n- `/start-cardagent.ps1`\\n\\n如果你想看更具体的结构，我可以继续列出某个目录，比如 `/card` 或 `/runtime`。', additional_kwargs={'refusal': None}, response_metadata={'token_usage': {'completion_tokens': 76, 'prompt_tokens': 6386, 'total_tokens': 6462, 'completion_tokens_details': None, 'prompt_tokens_details': {'audio_tokens': None, 'cached_tokens': 2560}}, 'model_provider': 'openai', 'model_name': 'gpt-5.4', 'system_fingerprint': None, 'id': 'resp_08ea8a5601e1cde3016a0ad895a8148194863c57bf58f2a708', 'finish_reason': 'stop', 'logprobs': None}, id='lc_run--019e3a5e-0095-7313-8e79-8a6c20c39d51-0', tool_calls=[], invalid_tool_calls=[], usage_metadata={'input_tokens': 6386, 'output_tokens': 76, 'total_tokens': 6462, 'input_token_details': {'cache_read': 2560}, 'output_token_details': {}})], 'files': {}}",
+  "error": null,
+  "metadata": {}
+}

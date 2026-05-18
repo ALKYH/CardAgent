@@ -1,0 +1,14 @@
+{
+  "session_id": "948bbffdf1ec4dfb845b5309ea488ba4",
+  "thread_id": "e2e-doc-summary",
+  "prompt": "Read the docs in this workspace and summarize the current MVP scope of CardAgent runtime in concise Chinese. Do not modify files. Do not run commands unless absolutely necessary.",
+  "status": "failed",
+  "started_at": "2026-05-18T08:32:45.319751+00:00",
+  "updated_at": "2026-05-18T08:34:53.238247+00:00",
+  "workspace_root": "E:\\Projects\\CardAgent",
+  "model": "openai:gpt-5.4",
+  "result": "",
+  "error": "Request timed out.",
+  "tool_log": [],
+  "metadata": {}
+}

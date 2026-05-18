@@ -1,0 +1,14 @@
+{
+  "session_id": "0df87a9701784811a4a6d0d42d1460ba",
+  "thread_id": "test-thread",
+  "prompt": "?? prompt",
+  "status": "started",
+  "started_at": "2026-05-18T08:29:58.284797+00:00",
+  "updated_at": "2026-05-18T08:29:58.284797+00:00",
+  "workspace_root": "E:\\Projects\\CardAgent",
+  "model": "openai:gpt-5.4",
+  "result": "",
+  "error": null,
+  "tool_log": [],
+  "metadata": {}
+}

@@ -1,0 +1,28 @@
+{
+  "model": "openai:gpt-5.4",
+  "model_provider": "openai",
+  "model_base_url": null,
+  "model_api_key_env": "OPENAI_API_KEY",
+  "model_timeout_seconds": 90,
+  "model_max_retries": 1,
+  "use_external_model_fallback": true,
+  "audit_dir": "runtime/data/audit",
+  "state_dir": "runtime/data/sessions",
+  "command_timeout_seconds": 120,
+  "command_output_limit": 12000,
+  "command_allowlist": [
+    "python",
+    "pytest",
+    "rg",
+    "uv",
+    "pip",
+    "git",
+    "dotnet",
+    "npm",
+    "pnpm",
+    "node"
+  ],
+  "memory_files": [
+    "./AGENTS.md"
+  ]
+}
