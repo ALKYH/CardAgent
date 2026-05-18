@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import re
 from typing import Callable
 
@@ -24,6 +25,8 @@ STATUS_LABELS = {
     "needs_followup": "Needs Follow-up",
 }
 
+BLOCK_WIDTH = 72
+
 
 @dataclass(slots=True)
 class TerminalProgressReporter:
@@ -36,6 +39,35 @@ class TerminalProgressReporter:
             self.writer(formatted_line)
 
 
+def print_cli_banner(title: str, writer: Callable[[str], None] = print) -> None:
+    writer("")
+    writer("=" * BLOCK_WIDTH)
+    writer(title)
+    writer("=" * BLOCK_WIDTH)
+
+
+def print_cli_block(title: str, lines: list[str], writer: Callable[[str], None] = print) -> None:
+    writer("")
+    writer("+" + "-" * (BLOCK_WIDTH - 2) + "+")
+    writer(f"| {title}")
+    writer("|" + "-" * (BLOCK_WIDTH - 2))
+    for line in lines:
+        if not line:
+            writer("|")
+            continue
+        if should_preserve_block_line(line):
+            writer(f"| {line}")
+            continue
+        for wrapped in wrap_text_block(line, width=BLOCK_WIDTH - 4):
+            writer(f"| {wrapped}")
+    writer("+" + "-" * (BLOCK_WIDTH - 2) + "+")
+
+
+def print_cli_key_values(items: dict[str, str], writer: Callable[[str], None] = print) -> None:
+    lines = [f"{key}: {value}" for key, value in items.items()]
+    print_cli_block("Session", lines, writer=writer)
+
+
 def format_progress_line_for_terminal(line: str) -> list[str]:
     stripped = line.strip()
     if not stripped:
@@ -46,16 +78,16 @@ def format_progress_line_for_terminal(line: str) -> list[str]:
         mode = format_mode_label(mode_match.group(1))
         return [
             "",
-            "=" * 64,
+            "=" * BLOCK_WIDTH,
             f"Mode: {mode}",
-            "=" * 64,
+            "=" * BLOCK_WIDTH,
         ]
 
     if stripped == "[plan] Checklist":
         return [
             "",
             "Plan",
-            "-" * 64,
+            "-" * BLOCK_WIDTH,
         ]
 
     plan_match = re.match(r"^\[plan:(\d+)\]\s+(.+)$", stripped)
@@ -96,13 +128,22 @@ def format_progress_line_for_terminal(line: str) -> list[str]:
             f"ReAct: {react_notice_match.group(1)}",
         ]
 
+    runtime_match = re.match(r"^\[runtime\]\s+(.+)$", stripped)
+    if runtime_match:
+        return [
+            "",
+            f"Runtime: {runtime_match.group(1)}",
+        ]
+
     thinking_match = re.match(r"^\[thinking\]\s+calling tools:\s+(.+)$", stripped)
     if thinking_match:
         return [f"  Tools  : {thinking_match.group(1)}"]
 
-    tool_match = re.match(r"^\[tool:([^\]]+)\]\s+(.+)$", stripped)
-    if tool_match:
-        return [f"  Tool   : {tool_match.group(1)} -> {tool_match.group(2)}"]
+    tool_block_match = re.match(r"^\[tool:([^\]]+)\]\s*\n?(.*)$", line, re.DOTALL)
+    if tool_block_match:
+        tool_name = tool_block_match.group(1)
+        tool_content = normalize_block_text(tool_block_match.group(2))
+        return format_tool_display_for_terminal(tool_name, tool_content)
 
     assistant_match = re.match(r"^\[assistant\]\s+(.+)$", stripped)
     if assistant_match:
@@ -121,21 +162,39 @@ def render_invocation_result(result: AgentInvocationResult, output_format: str) 
 
 def render_terminal_result(result: AgentInvocationResult) -> str:
     final_text = normalize_block_text(result.final_text) or "(empty response)"
+    fallback = None
+    if hasattr(result.trace, "to_dict"):
+        try:
+            fallback = result.trace.to_dict().get("fallback")
+        except Exception:
+            fallback = None
+
     lines = [
         "",
-        "=" * 64,
+        "=" * BLOCK_WIDTH,
         "CardAgent Result",
-        "=" * 64,
+        "=" * BLOCK_WIDTH,
         f"Requested mode: {format_mode_label(result.trace.requested_mode)}",
         f"Resolved mode : {format_mode_label(result.trace.resolved_mode)}",
     ]
+
+    if isinstance(fallback, dict):
+        lines.extend(
+            [
+                "",
+                "Fallback",
+                "-" * BLOCK_WIDTH,
+                f"Category: {fallback.get('category', '')}",
+                f"Summary : {fallback.get('summary', '')}",
+            ]
+        )
 
     if result.trace.plan_steps:
         lines.extend(
             [
                 "",
                 "Plan Summary",
-                "-" * 64,
+                "-" * BLOCK_WIDTH,
             ]
         )
         for index, step in enumerate(result.trace.plan_steps, start=1):
@@ -146,7 +205,7 @@ def render_terminal_result(result: AgentInvocationResult) -> str:
             [
                 "",
                 "Execution Summary",
-                "-" * 64,
+                "-" * BLOCK_WIDTH,
             ]
         )
         for item in result.trace.plan_outcomes:
@@ -160,7 +219,7 @@ def render_terminal_result(result: AgentInvocationResult) -> str:
             [
                 "",
                 "ReAct Summary",
-                "-" * 64,
+                "-" * BLOCK_WIDTH,
             ]
         )
         for item in result.trace.react_iterations:
@@ -178,9 +237,9 @@ def render_terminal_result(result: AgentInvocationResult) -> str:
         [
             "",
             "Final Response",
-            "-" * 64,
+            "-" * BLOCK_WIDTH,
             final_text,
-            "=" * 64,
+            "=" * BLOCK_WIDTH,
         ]
     )
     return "\n".join(lines)
@@ -280,3 +339,76 @@ def format_status_label(status: str) -> str:
 
 def normalize_block_text(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def wrap_text_block(text: str, width: int) -> list[str]:
+    text = str(text)
+    if len(text) <= width:
+        return [text]
+
+    chunks: list[str] = []
+    current = text
+    while len(current) > width:
+        split_at = current.rfind(" ", 0, width + 1)
+        if split_at <= 0:
+            split_at = width
+        chunks.append(current[:split_at].rstrip())
+        current = current[split_at:].lstrip()
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def format_tool_display_for_terminal(tool_name: str, tool_content: str) -> list[str]:
+    normalized_tool = tool_name.strip()
+    normalized_content = normalize_block_text(tool_content)
+
+    if normalized_tool in {"read_text_file", "read_file"}:
+        preview_lines = [f"  Tool   : {normalized_tool}", "  Result : file content"]
+        for line in normalized_content.splitlines():
+            preview_lines.append(format_preserved_content_line(line))
+        return preview_lines
+
+    if normalized_tool in {
+        "write_text_file",
+        "write_file",
+        "replace_text_in_file",
+        "edit_file",
+        "make_directory",
+        "move_path",
+        "delete_path",
+        "run_command",
+    }:
+        parsed = try_parse_json_object(normalized_content)
+        if parsed is not None:
+            lines = [f"  Tool   : {normalized_tool}", "  Result : operation summary"]
+            for key, value in parsed.items():
+                lines.append(f"    {key}: {render_json_scalar(value)}")
+            return lines
+
+    return [f"  Tool   : {normalized_tool} -> {normalized_content}"]
+
+
+def try_parse_json_object(text: str) -> dict[str, object] | None:
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return None
+    if isinstance(parsed, dict):
+        return parsed
+    return None
+
+
+def render_json_scalar(value: object) -> str:
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return str(value)
+    return json.dumps(value, ensure_ascii=False)
+
+
+def should_preserve_block_line(line: str) -> bool:
+    return bool(line[:1].isspace())
+
+
+def format_preserved_content_line(line: str) -> str:
+    expanded = line.replace("\t", "    ")
+    return f"    {expanded}" if expanded else "    "

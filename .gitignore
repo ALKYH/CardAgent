@@ -1,0 +1,28 @@
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Python cache and bytecode
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local runtime outputs
+runtime/data/audit/*.json
+runtime/data/sessions/*.json
+!runtime/data/audit/.gitkeep
+!runtime/data/sessions/.gitkeep
+
+# OS/editor noise
+.DS_Store
+Thumbs.db

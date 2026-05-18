@@ -4,21 +4,42 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+from pathlib import Path
 
 from runtime.host.agent.orchestrator import AUTO_MODE, PLAN_EXECUTE_MODE, REACT_MODE
 from runtime.host.agent.factory import AgentRuntime, build_agent_runtime
-from runtime.host.app.formatting import TerminalProgressReporter, render_terminal_result
+from runtime.host.app.formatting import (
+    TerminalProgressReporter,
+    print_cli_banner,
+    print_cli_block,
+    print_cli_key_values,
+    render_terminal_result,
+)
+from runtime.host.app.prompt_rewrite import (
+    PROMPT_REWRITE_AUTO,
+    PROMPT_REWRITE_OFF,
+    PROMPT_REWRITE_ON,
+    normalize_prompt_rewrite_mode,
+    rewrite_prompt_for_cli,
+)
+from runtime.host.config.loader import load_runtime_config
 from runtime.host.config.models import RuntimeConfig
 
 
 HELP_TEXT = """Commands:
   /help                Show this help
   /config              Show active runtime config
+  /workspace           Show current workspace
+  /workspace <path>    Switch workspace and rebuild runtime
   /thread <id>         Switch the active thread id
   /mode                Show current execution mode
   /mode auto           Auto-select Plan+Execute or ReAct
   /mode plan           Force Plan+Execute mode
   /mode react          Force ReAct mode
+  /rewrite             Show current prompt rewrite mode
+  /rewrite auto        Auto rewrite input prompts
+  /rewrite on          Always rewrite input prompts
+  /rewrite off         Disable prompt rewrite
   /init                Force runtime initialization now
   /exit                Exit interactive mode
   /quit                Exit interactive mode
@@ -32,17 +53,24 @@ class InteractiveSession:
     config: RuntimeConfig
     thread_id: str
     mode: str = AUTO_MODE
+    prompt_rewrite: str = PROMPT_REWRITE_AUTO
+    is_running: bool = False
     runtime: AgentRuntime | None = None
 
 
 def run_interactive_shell(config: RuntimeConfig, thread_id: str) -> int:
     session = InteractiveSession(config=config, thread_id=thread_id)
 
-    print("CardAgent interactive shell")
-    print(f"Workspace: {config.workspace_root}")
-    print(f"Model: {config.model}")
-    print(f"Thread: {session.thread_id}")
-    print(f"Mode: {session.mode}")
+    print_cli_banner("CardAgent Interactive Shell")
+    print_cli_key_values(
+        {
+            "Workspace": str(config.workspace_root),
+            "Model": config.model,
+            "Thread": session.thread_id,
+            "Mode": session.mode,
+            "Rewrite": session.prompt_rewrite,
+        }
+    )
     print("Type /help for commands.")
     print("Runtime initialization is lazy and will happen on first agent prompt.")
 
@@ -68,6 +96,21 @@ def run_interactive_shell(config: RuntimeConfig, thread_id: str) -> int:
             print(config.to_pretty_json())
             continue
 
+        if user_input == "/workspace":
+            print(f"Current workspace: {session.config.workspace_root}")
+            continue
+
+        if user_input.startswith("/workspace "):
+            next_workspace = user_input.split(" ", 1)[1].strip()
+            if not next_workspace:
+                print("Workspace path cannot be empty.")
+                continue
+            try:
+                switch_workspace(session, Path(next_workspace))
+            except Exception as exc:
+                print(f"[workspace-error] {exc}")
+            continue
+
         if user_input == "/mode":
             print(f"Current mode: {session.mode}")
             continue
@@ -79,6 +122,19 @@ def run_interactive_shell(config: RuntimeConfig, thread_id: str) -> int:
                 continue
             session.mode = next_mode
             print(f"Switched mode to: {session.mode}")
+            continue
+
+        if user_input == "/rewrite":
+            print(f"Current prompt rewrite mode: {session.prompt_rewrite}")
+            continue
+
+        if user_input.startswith("/rewrite "):
+            next_rewrite = normalize_prompt_rewrite_mode(user_input.split(" ", 1)[1].strip())
+            if next_rewrite not in {PROMPT_REWRITE_AUTO, PROMPT_REWRITE_ON, PROMPT_REWRITE_OFF}:
+                print("Supported rewrite modes: auto, on, off")
+                continue
+            session.prompt_rewrite = next_rewrite
+            print(f"Switched prompt rewrite mode to: {session.prompt_rewrite}")
             continue
 
         if user_input == "/init":
@@ -95,9 +151,29 @@ def run_interactive_shell(config: RuntimeConfig, thread_id: str) -> int:
             continue
 
         try:
+            if session.is_running:
+                print("[runtime-busy] A run is already in progress for this session.")
+                continue
+            session.is_running = True
             runtime = ensure_runtime(session)
-            result = runtime.invoke(
+            rewrite = rewrite_prompt_for_cli(
                 prompt=user_input,
+                config=session.config,
+                mode=session.mode,
+                rewrite_mode=session.prompt_rewrite,
+            )
+            if rewrite.rewrite_applied:
+                print_cli_block(
+                    "Prompt Rewrite",
+                    [
+                        f"Mode: {session.prompt_rewrite}",
+                        *[f"Note: {note}" for note in rewrite.rewrite_notes],
+                        "",
+                        rewrite.rewritten_prompt,
+                    ],
+                )
+            result = runtime.invoke(
+                prompt=rewrite.rewritten_prompt,
                 thread_id=session.thread_id,
                 mode=session.mode,
                 reporter=TerminalProgressReporter(),
@@ -106,15 +182,17 @@ def run_interactive_shell(config: RuntimeConfig, thread_id: str) -> int:
             print(render_terminal_result(result))
         except Exception as exc:
             print(f"[agent-error] {exc}")
+        finally:
+            session.is_running = False
 
 
 def ensure_runtime(session: InteractiveSession) -> AgentRuntime:
     if session.runtime is not None:
         return session.runtime
 
-    print("Initializing runtime...")
+    print_cli_block("Runtime", ["Initializing runtime..."])
     session.runtime = build_agent_runtime(config=session.config)
-    print("Runtime ready.")
+    print_cli_block("Runtime", ["Runtime ready."])
     return session.runtime
 
 
@@ -138,14 +216,14 @@ def prompt_for_approval(requests: list[dict[str, object]]) -> list[dict[str, obj
         args = request.get("args", {})
 
         print("")
-        print("=" * 64)
-        print(f"Approval Required: {name} ({index}/{len(requests)})")
-        print("=" * 64)
+        print_cli_banner(f"Approval Required: {name} ({index}/{len(requests)})")
         if description:
             print(description)
         if args not in (None, {}):
-            print("Args:")
-            print(json.dumps(args, ensure_ascii=False, indent=2))
+            print_cli_block(
+                "Args",
+                json.dumps(args, ensure_ascii=False, indent=2).splitlines(),
+            )
 
         while True:
             user_input = input("Decision [approve/reject]: ").strip().lower()
@@ -162,3 +240,21 @@ def prompt_for_approval(requests: list[dict[str, object]]) -> list[dict[str, obj
             print("Please enter 'approve' or 'reject'.")
 
     return decisions
+
+
+def switch_workspace(session: InteractiveSession, workspace_path: Path) -> None:
+    next_config = load_runtime_config(
+        workspace_root=workspace_path,
+        config_path=session.config.config_path,
+        model_override=session.config.model,
+    )
+    session.config = next_config
+    session.runtime = None
+    print_cli_block(
+        "Workspace Switched",
+        [
+            f"Workspace: {session.config.workspace_root}",
+            f"Model: {session.config.model}",
+            "Runtime will be reinitialized on next prompt.",
+        ],
+    )

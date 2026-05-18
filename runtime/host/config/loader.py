@@ -81,6 +81,35 @@ def load_runtime_config(
         "cargo",
         "go",
     ]
+    command_blocklist_terms = raw.get("command_blocklist_terms") or [
+        "..\\",
+        "../",
+        "\\\\?\\",
+        "\\??\\",
+        " del ",
+        " rmdir ",
+        " rd ",
+        " format ",
+        " mklink ",
+        " subst ",
+        " robocopy ",
+        " xcopy ",
+        " move-item ",
+        " remove-item ",
+        " powershell ",
+        " pwsh ",
+        " cmd /c",
+        " start-process ",
+        " invoke-expression",
+        " iex ",
+        " set-location ",
+        " push-location ",
+        " pop-location ",
+        "copy-item ",
+        "copy ",
+        "move ",
+        "ren ",
+    ]
     command_timeout_seconds = int(raw.get("command_timeout_seconds") or 120)
     command_output_limit = int(raw.get("command_output_limit") or 12000)
 
@@ -97,6 +126,7 @@ def load_runtime_config(
         state_dir=state_dir,
         memory_files=memory_files,
         command_allowlist=command_allowlist,
+        command_blocklist_terms=command_blocklist_terms,
         command_timeout_seconds=command_timeout_seconds,
         command_output_limit=command_output_limit,
         config_path=config_path.expanduser().resolve() if config_path else None,

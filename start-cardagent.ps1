@@ -5,14 +5,17 @@ param(
     [ValidateSet("auto", "plan-execute", "react")]
     [string]$Mode = "auto",
     [ValidateSet("terminal", "markdown", "plain")]
-    [string]$OutputFormat = "terminal"
+    [string]$OutputFormat = "terminal",
+    [ValidateSet("auto", "on", "off")]
+    [string]$PromptRewrite = "auto"
 )
 
 $argsList = @(
     "-m", "runtime.host.app",
     "--workspace", $Workspace,
     "--mode", $Mode,
-    "--output-format", $OutputFormat
+    "--output-format", $OutputFormat,
+    "--prompt-rewrite", $PromptRewrite
 )
 
 if ($Interactive) {

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from html import unescape
+from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
 from typing import Iterable
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 from langchain_core.tools import tool
 
@@ -17,6 +22,7 @@ from runtime.host.tools.workspace import (
     ensure_workspace_path,
     filter_visible_paths,
     is_protected_path,
+    normalize_workspace_path,
     to_display_path,
 )
 
@@ -26,6 +32,7 @@ def create_project_tools(config: RuntimeConfig) -> list:
         create_list_directory_tool(config),
         create_glob_search_tool(config),
         create_rg_search_tool(config),
+        create_read_webpage_tool(config),
         create_read_text_file_tool(config),
         create_write_text_file_tool(config),
         create_replace_text_in_file_tool(config),
@@ -139,6 +146,66 @@ def create_rg_search_tool(config: RuntimeConfig):
         return "\n".join(lines) if lines else "(no matches)"
 
     return rg_search
+
+
+def create_read_webpage_tool(config: RuntimeConfig):
+    @tool
+    def read_webpage(url: str, max_chars: int = 12000) -> str:
+        """Fetch a webpage by HTTP/HTTPS URL and return readable UTF-8 text content."""
+
+        parsed = urlparse(url.strip())
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError("Only http:// and https:// URLs are supported.")
+        if not parsed.netloc:
+            raise ValueError("URL must include a hostname.")
+
+        request = Request(
+            url,
+            headers={
+                "User-Agent": "CardAgentRuntime/0.1 (+https://local.cardagent.runtime)",
+                "Accept": "text/html, text/plain, application/json;q=0.9, */*;q=0.1",
+            },
+            method="GET",
+        )
+
+        try:
+            with urlopen(request, timeout=config.command_timeout_seconds) as response:
+                status = getattr(response, "status", None) or response.getcode()
+                content_type = response.headers.get("Content-Type", "")
+                charset = response.headers.get_content_charset() or "utf-8"
+                payload = response.read()
+        except HTTPError as exc:
+            raise RuntimeError(f"HTTP request failed with status {exc.code}: {exc.reason}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Failed to open URL: {exc.reason}") from exc
+
+        lowered_type = content_type.lower()
+        if any(token in lowered_type for token in {"image/", "audio/", "video/", "application/octet-stream"}):
+            raise ValueError(f"Unsupported content type for text extraction: {content_type or 'unknown'}")
+
+        text = decode_web_response(payload, charset)
+        if "html" in lowered_type or looks_like_html(text):
+            title, body_text = extract_html_text(text)
+            text_body = body_text or text
+        else:
+            title = ""
+            text_body = text
+
+        normalized_body = normalize_web_text(text_body)
+        limit = max(1, min(max_chars, config.command_output_limit))
+        clamped_body = clamp_text(normalized_body, limit)
+
+        lines = [
+            f"URL: {url}",
+            f"Status: {status}",
+            f"Content-Type: {content_type or 'unknown'}",
+        ]
+        if title:
+            lines.append(f"Title: {title}")
+        lines.extend(["", clamped_body or "(empty response body)"])
+        return "\n".join(lines)
+
+    return read_webpage
 
 
 def create_read_text_file_tool(config: RuntimeConfig):
@@ -284,7 +351,7 @@ def create_move_path_tool(config: RuntimeConfig):
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         moved = shutil.move(str(source), str(destination))
-        moved_path = Path(moved).resolve()
+        moved_path = normalize_workspace_path(Path(moved))
         return json.dumps(
             {
                 "source_path": to_display_path(source, config.workspace_root),
@@ -338,9 +405,9 @@ def resolve_workspace_input_path(path: str, workspace_root: Path, allow_missing:
     else:
         candidate = workspace_root / normalized
 
-    resolved = candidate.expanduser().resolve()
+    resolved = normalize_workspace_path(candidate)
     if allow_missing:
-        workspace_root_resolved = workspace_root.expanduser().resolve()
+        workspace_root_resolved = normalize_workspace_path(workspace_root)
         try:
             resolved.relative_to(workspace_root_resolved)
         except ValueError as exc:
@@ -453,3 +520,84 @@ def iter_candidate_files(target: Path, file_glob: str) -> Iterable[Path]:
         return
 
     yield from (path for path in target.glob(file_glob) if path.is_file())
+
+
+def decode_web_response(payload: bytes, charset: str) -> str:
+    try:
+        return payload.decode(charset, errors="replace")
+    except LookupError:
+        return payload.decode("utf-8", errors="replace")
+
+
+def looks_like_html(text: str) -> bool:
+    preview = text[:500].lower()
+    return "<html" in preview or "<body" in preview or "<!doctype html" in preview
+
+
+def normalize_web_text(text: str) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    return normalized.strip()
+
+
+def extract_html_text(html: str) -> tuple[str, str]:
+    parser = HtmlTextExtractor()
+    parser.feed(html)
+    parser.close()
+    title = normalize_web_text(parser.title)
+    body = normalize_web_text(parser.get_text())
+    return title, body
+
+
+class HtmlTextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._chunks: list[str] = []
+        self._title_chunks: list[str] = []
+        self._skip_depth = 0
+        self._in_title = False
+
+    @property
+    def title(self) -> str:
+        return unescape(" ".join(self._title_chunks))
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        lowered = tag.lower()
+        if lowered in {"script", "style", "noscript"}:
+            self._skip_depth += 1
+            return
+        if lowered == "title":
+            self._in_title = True
+            return
+        if lowered in {"p", "div", "section", "article", "header", "footer", "li", "ul", "ol", "br", "tr", "table"}:
+            self._chunks.append("\n")
+        if lowered in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self._chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        lowered = tag.lower()
+        if lowered in {"script", "style", "noscript"} and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if lowered == "title":
+            self._in_title = False
+            return
+        if lowered in {"p", "div", "section", "article", "header", "footer", "li", "ul", "ol", "tr", "table"}:
+            self._chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            stripped = data.strip()
+            if stripped:
+                self._title_chunks.append(stripped)
+        if self._skip_depth > 0:
+            return
+        stripped = data.strip()
+        if stripped:
+            self._chunks.append(unescape(stripped))
+
+    def get_text(self) -> str:
+        text = " ".join(self._chunks)
+        text = re.sub(r"[ \t]+", " ", text)
+        text = re.sub(r" *\n *", "\n", text)
+        return text

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import re
 from typing import Any, Callable
+import uuid
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
@@ -20,6 +21,7 @@ REACT_MODE = "react"
 STATUS_CONTINUE_DEFAULT = "no"
 STEP_STATUS_DONE = "done"
 STEP_STATUS_NEEDS_FOLLOWUP = "needs_followup"
+TOOL_CANCELLED_MARKER = "was cancelled - another message came in before it could be completed."
 
 
 @dataclass(slots=True)
@@ -344,70 +346,82 @@ def run_graph_turn(
 ) -> tuple[Any, str, list[dict[str, str]]]:
     from langgraph.types import Command
 
-    current_input: Any = {
-        "messages": [
-            {
-                "role": "user",
-                "content": prompt,
-            }
-        ]
-    }
+    for attempt in range(2):
+        active_thread_id = thread_id if attempt == 0 else build_retry_thread_id(thread_id)
+        current_input: Any = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt,
+                }
+            ]
+        }
 
-    final_chunk = None
-    messages_seen = get_existing_message_count(graph=graph, thread_id=thread_id)
-    tool_events: list[dict[str, str]] = []
-    loops = 0
+        final_chunk = None
+        messages_seen = get_existing_message_count(graph=graph, thread_id=active_thread_id)
+        tool_events: list[dict[str, str]] = []
+        loops = 0
 
-    while True:
-        loops += 1
-        if loops > 12:
-            raise RuntimeError("Graph execution exceeded interrupt resume limit.")
+        while True:
+            loops += 1
+            if loops > 12:
+                raise RuntimeError("Graph execution exceeded interrupt resume limit.")
 
-        iterator = graph.stream(
-            current_input,
-            config={"configurable": {"thread_id": thread_id}},
-            stream_mode="values",
-        )
+            iterator = graph.stream(
+                current_input,
+                config={"configurable": {"thread_id": active_thread_id}},
+                stream_mode="values",
+            )
 
-        interrupted_payloads: list[Any] = []
-        for chunk in iterator:
-            final_chunk = chunk
-            messages = chunk.get("messages") if isinstance(chunk, dict) else None
-            if isinstance(chunk, dict):
-                interrupts = chunk.get("interrupts")
-                if isinstance(interrupts, tuple):
-                    interrupted_payloads.extend(interrupts)
+            interrupted_payloads: list[Any] = []
+            for chunk in iterator:
+                final_chunk = chunk
+                messages = chunk.get("messages") if isinstance(chunk, dict) else None
+                if isinstance(chunk, dict):
+                    interrupts = chunk.get("interrupts")
+                    if isinstance(interrupts, tuple):
+                        interrupted_payloads.extend(interrupts)
 
-            if not isinstance(messages, list):
-                continue
-
-            new_messages = messages[messages_seen:]
-            messages_seen = len(messages)
-            for message in new_messages:
-                event = format_runtime_event(message)
-                if event is None:
+                if not isinstance(messages, list):
                     continue
-                tool_events.append(event)
+
+                new_messages = messages[messages_seen:]
+                messages_seen = len(messages)
+                for message in new_messages:
+                    event = format_runtime_event(message)
+                    if event is None:
+                        continue
+                    tool_events.append(event)
+                    if reporter is not None:
+                        reporter(event["display"])
+
+            interrupts = collect_pending_interrupts(graph=graph, thread_id=active_thread_id)
+            if not interrupts and not interrupted_payloads:
+                break
+
+            pending_interrupts = normalize_interrupt_requests(interrupts or interrupted_payloads)
+            if not pending_interrupts:
+                break
+            if approval_handler is None:
+                raise RuntimeError("Execution paused for approval, but no approval handler is configured.")
+
+            decisions = approval_handler(pending_interrupts)
+            current_input = Command(resume={"decisions": decisions})
+
+        if final_chunk is None:
+            raise RuntimeError("Graph execution produced no result.")
+
+        final_text = extract_text(final_chunk)
+        if contains_cancellation_signal(tool_events, final_text):
+            if attempt == 0:
                 if reporter is not None:
-                    reporter(event["display"])
+                    reporter("[runtime] detected cancelled tool calls; retrying in isolated turn")
+                continue
+            raise RuntimeError("Tool calls were cancelled repeatedly due to message interference.")
 
-        interrupts = collect_pending_interrupts(graph=graph, thread_id=thread_id)
-        if not interrupts and not interrupted_payloads:
-            break
+        return final_chunk, final_text, tool_events
 
-        pending_interrupts = normalize_interrupt_requests(interrupts or interrupted_payloads)
-        if not pending_interrupts:
-            break
-        if approval_handler is None:
-            raise RuntimeError("Execution paused for approval, but no approval handler is configured.")
-
-        decisions = approval_handler(pending_interrupts)
-        current_input = Command(resume={"decisions": decisions})
-
-    if final_chunk is None:
-        raise RuntimeError("Graph execution produced no result.")
-
-    return final_chunk, extract_text(final_chunk), tool_events
+    raise RuntimeError("Graph execution failed after retry.")
 
 
 def get_existing_message_count(graph: Any, thread_id: str) -> int:
@@ -465,17 +479,33 @@ def normalize_interrupt_requests(interrupts: tuple[Any, ...] | list[Any]) -> lis
     return normalized
 
 
+def build_retry_thread_id(thread_id: str) -> str:
+    return f"{thread_id}::retry::{uuid.uuid4().hex[:8]}"
+
+
+def contains_cancellation_signal(tool_events: list[dict[str, str]], final_text: str) -> bool:
+    if TOOL_CANCELLED_MARKER in final_text:
+        return True
+
+    for event in tool_events:
+        content = str(event.get("content", ""))
+        if TOOL_CANCELLED_MARKER in content:
+            return True
+
+    return False
+
+
 def format_runtime_event(message: Any) -> dict[str, str] | None:
     if not isinstance(message, BaseMessage):
         return None
 
     if isinstance(message, ToolMessage):
-        preview = summarize_text(message.content)
+        preview = summarize_tool_output(message.name or "tool", message.content)
         return {
             "type": "tool",
             "name": message.name or "tool",
             "content": preview,
-            "display": f"[tool:{message.name or 'tool'}] {preview}",
+            "display": f"[tool:{message.name or 'tool'}]\n{preview}",
         }
 
     if isinstance(message, AIMessage):
@@ -525,6 +555,34 @@ def summarize_text(text: Any, limit: int = 240) -> str:
         return rendered
     omitted = len(rendered) - limit
     return f"{rendered[:limit]}...[truncated {omitted} chars]"
+
+
+def summarize_tool_output(tool_name: str, content: Any) -> str:
+    normalized_name = tool_name.strip()
+    rendered = str(content).replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    if TOOL_CANCELLED_MARKER in rendered:
+        return rendered
+
+    if normalized_name in {"read_text_file", "read_file"}:
+        lines = rendered.splitlines()
+        if len(lines) <= 24:
+            return "\n".join(lines)
+        omitted = len(lines) - 24
+        return "\n".join(lines[:24] + [f"...[truncated {omitted} lines]"])
+
+    if normalized_name in {
+        "write_text_file",
+        "write_file",
+        "replace_text_in_file",
+        "edit_file",
+        "make_directory",
+        "move_path",
+        "delete_path",
+    }:
+        return rendered
+
+    return summarize_text(rendered)
 
 
 def build_plan_prompt(original_task: str) -> str:

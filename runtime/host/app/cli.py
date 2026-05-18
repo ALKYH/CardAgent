@@ -11,9 +11,16 @@ from runtime.host.app.formatting import (
     OUTPUT_FORMAT_PLAIN,
     OUTPUT_FORMAT_TERMINAL,
     TerminalProgressReporter,
+    print_cli_block,
     render_invocation_result,
 )
 from runtime.host.app.interactive import prompt_for_approval
+from runtime.host.app.prompt_rewrite import (
+    PROMPT_REWRITE_AUTO,
+    PROMPT_REWRITE_OFF,
+    PROMPT_REWRITE_ON,
+    rewrite_prompt_for_cli,
+)
 from runtime.host.config.loader import load_runtime_config
 
 
@@ -82,6 +89,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=OUTPUT_FORMAT_TERMINAL,
         help="Render final output as terminal, markdown, or plain text.",
     )
+    parser.add_argument(
+        "--prompt-rewrite",
+        type=str,
+        choices=[PROMPT_REWRITE_AUTO, PROMPT_REWRITE_ON, PROMPT_REWRITE_OFF],
+        default=PROMPT_REWRITE_AUTO,
+        help="Rewrite input prompts before execution: auto, on, or off.",
+    )
     return parser
 
 
@@ -120,8 +134,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     from runtime.host.agent.factory import build_agent_runtime
 
     runtime = build_agent_runtime(config=config)
-    result = runtime.invoke(
+    rewrite = rewrite_prompt_for_cli(
         prompt=args.prompt,
+        config=config,
+        mode=args.mode,
+        rewrite_mode=args.prompt_rewrite,
+    )
+    if args.output_format == OUTPUT_FORMAT_TERMINAL and rewrite.rewrite_applied:
+        print_cli_block(
+            "Prompt Rewrite",
+            [
+                f"Mode: {args.prompt_rewrite}",
+                *[f"Note: {note}" for note in rewrite.rewrite_notes],
+                "",
+                rewrite.rewritten_prompt,
+            ],
+        )
+    result = runtime.invoke(
+        prompt=rewrite.rewritten_prompt,
         thread_id=args.thread_id,
         mode=args.mode,
         reporter=TerminalProgressReporter() if args.output_format == OUTPUT_FORMAT_TERMINAL else None,

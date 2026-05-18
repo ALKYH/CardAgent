@@ -15,8 +15,10 @@ def build_system_prompt(config: RuntimeConfig) -> str:
         "for smaller focused tasks, use a ReAct loop: inspect context, choose the best tool, reflect on tool output, decide whether to continue, and stop when done. "
         "Use built-in planning and filesystem tools first when possible. "
         "Custom maintenance tools are available for project work: list_directory, glob_search, rg_search, "
+        "read_webpage, "
         "read_text_file, write_text_file, replace_text_in_file, make_directory, move_path, delete_path, and "
-        "the controlled run_command tool for build, test, and inspection commands inside the workspace. "
+        "the controlled run_command tool for build, test, inspection, and other allowed commands inside the workspace. "
+        "When a task needs reading a public webpage by URL, prefer read_webpage instead of shelling out. "
         "Do not attempt dangerous or unrelated system commands. "
         f"The configured workspace is: {config.workspace_root}."
     )

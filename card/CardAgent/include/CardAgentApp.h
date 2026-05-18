@@ -1,0 +1,135 @@
+#pragma once
+
+#include "CardAgentTypes.h"
+#include "InputManager.h"
+#include "SettingsStore.h"
+#include "TransportManager.h"
+#include "UiPrimitives.h"
+
+#include "M5Cardputer.h"
+
+#include <FS.h>
+#include <SD.h>
+#include <SPI.h>
+#include <deque>
+#include <string>
+#include <vector>
+
+class CardAgentApp {
+public:
+    void setup();
+    void loop();
+
+private:
+    static constexpr uint32_t kFrameIntervalMs = 33;
+    static constexpr uint32_t kCursorBlinkMs   = 500;
+    static constexpr size_t kMaxChatLines      = 12;
+    static constexpr int kHomePanelCount       = 3;
+
+    struct BootEntry {
+        std::string text;
+        uint16_t color = TFT_GREEN;
+
+        BootEntry() = default;
+        BootEntry(std::string value, uint16_t tint) : text(std::move(value)), color(tint)
+        {
+        }
+    };
+
+    LGFX_Sprite canvas_ = LGFX_Sprite(&M5Cardputer.Display);
+    InputManager inputManager_;
+    SettingsStore settingsStore_;
+    TransportManager transport_;
+    AppSettings settings_;
+    SPIClass sdSpi_ = SPIClass(FSPI);
+
+    AppScreen screen_               = AppScreen::Splash;
+    std::deque<ChatMessage> chat_;
+    std::string inputBuffer_;
+    bool cursorVisible_             = true;
+    uint32_t lastCursorToggleMs_    = 0;
+    uint32_t lastFrameMs_           = 0;
+    uint32_t screenStartedMs_       = 0;
+
+    std::vector<BootEntry> bootEntries_;
+    std::vector<BootEntry> visibleBootEntries_;
+    size_t nextBootEntryIndex_      = 0;
+    uint32_t nextBootRevealMs_      = 0;
+    uint32_t bootCompletedMs_       = 0;
+
+    int settingsMenuIndex_          = 0;
+    int blePageIndex_               = 0;
+    int wifiPageIndex_              = 0;
+    int displayPageIndex_           = 0;
+
+    std::vector<WifiNetworkInfo> wifiNetworks_;
+    std::string statusText_;
+    uint32_t statusUntilMs_         = 0;
+    SmoothValue pageOffset_;
+    SmoothValue monitorCursor_;
+    SmoothValue fileCursor_;
+    SmoothValue fileScroll_;
+    HomePanel activeHomePanel_      = HomePanel::Chat;
+    int monitorSelectionIndex_      = 0;
+    int fileSelectionIndex_         = 0;
+    bool sdMounted_                 = false;
+    std::string currentPath_        = "/";
+    std::vector<std::string> fileEntries_;
+    std::vector<bool> fileEntryDir_;
+    std::string filePanelTitle_     = "/";
+    MarqueeText filePathMarquee_;
+
+    void createCanvas();
+    void beginBootSequence();
+    void buildBootEntries();
+    void applySettings();
+    void saveSettings();
+    void setStatus(const std::string& text, uint32_t durationMs = 1500);
+    void pollIncomingMessages();
+    void appendChat(const std::string& text, bool outgoing);
+    void submitInput();
+    void popUtf8(std::string& text);
+    void scanWifiNetworks();
+    void mountSdCard();
+    void refreshFileEntries();
+    void openSelectedFileEntry();
+    void navigateToParentDirectory();
+    void setActiveHomePanel(HomePanel panel);
+    void updateHomePanelAnimations();
+
+    void updateSplash(uint32_t now);
+    void updateBootLog(uint32_t now);
+    void updateTerminal(const FrameInput& input);
+    void updateSettingsMenu(const FrameInput& input);
+    void updateBleSettings(const FrameInput& input);
+    void updateWifiSettings(const FrameInput& input);
+    void updateDisplaySettings(const FrameInput& input);
+    void updateAboutScreen(const FrameInput& input);
+
+    void renderCurrentScreen(uint32_t now);
+    void drawSplash(uint32_t now);
+    void drawBootLog();
+    void drawTerminal();
+    void drawHomePanelFrame(int panelIndex, int x, int y, int w, int h, const char* title, bool active);
+    void drawChatPanel(int x, int y, int w, int h);
+    void drawMonitorPanel(int x, int y, int w, int h);
+    void drawFilesPanel(int x, int y, int w, int h, uint32_t now);
+    void drawSettingsMenu();
+    void drawBleSettings();
+    void drawWifiSettings();
+    void drawDisplaySettings();
+    void drawAboutScreen();
+
+    void drawPageFrame(const char* title, const char* hint);
+    void drawStatusBar();
+    void drawSelectableRow(int y, const std::string& label, const std::string& value, bool selected);
+    void drawFooterStatus();
+    void drawScrollableTextBlock(int x, int y, int w, uint32_t now, const std::string& text, uint16_t color, uint16_t bg);
+
+    std::string trimToCells(const std::string& text, int maxCells) const;
+    std::string trimWithOffset(const std::string& text, int startCell, int maxCells) const;
+    int utf8DisplayCells(const std::string& text) const;
+    size_t utf8CharLength(uint8_t lead) const;
+    std::string wifiAuthLabel(uint8_t authMode) const;
+    const char* onOffLabel(bool enabled) const;
+};

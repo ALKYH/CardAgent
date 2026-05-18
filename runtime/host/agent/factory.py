@@ -19,6 +19,7 @@ from runtime.host.agent.orchestrator import (
     ApprovalHandler,
     run_task_with_mode,
 )
+from runtime.host.agent.fallbacks import FallbackTrace, try_handle_runtime_error
 from runtime.host.agent.prompts import build_system_prompt
 from runtime.host.audit.store import (
     create_audit_record,
@@ -86,6 +87,28 @@ class AgentRuntime:
             save_audit_record(self.config, audit)
             return invocation
         except Exception as exc:
+            fallback = try_handle_runtime_error(exc, reporter=reporter)
+            if fallback is not None:
+                trace = FallbackTrace(
+                    requested_mode=mode,
+                    resolved_mode=mode,
+                    category=fallback.category,
+                    summary=fallback.summary,
+                    tool_events=[],
+                )
+                invocation = AgentInvocationResult(
+                    raw_result={"error": str(exc), "fallback_category": fallback.category},
+                    final_text=fallback.user_message,
+                    trace=trace,
+                )
+                session.metadata["execution"] = invocation.trace.to_dict()
+                audit.metadata["execution"] = invocation.trace.to_dict()
+                mark_session_succeeded(session, invocation.final_text)
+                mark_audit_succeeded(audit, invocation.final_text, session.updated_at)
+                save_session_record(self.config, session)
+                save_audit_record(self.config, audit)
+                return invocation
+
             message = str(exc)
             mark_session_failed(session, message)
             mark_audit_failed(audit, message, session.updated_at)

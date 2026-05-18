@@ -21,6 +21,7 @@ class RuntimeConfig:
     state_dir: Path
     memory_files: list[str]
     command_allowlist: list[str]
+    command_blocklist_terms: list[str]
     command_timeout_seconds: int
     command_output_limit: int
     config_path: Path | None = None

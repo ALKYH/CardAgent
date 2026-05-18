@@ -51,16 +51,124 @@ python -m runtime.host.app --workspace e:\Projects\CardAgent --interactive
 
 - `/help`
 - `/config`
+- `/workspace`
+- `/workspace <path>`
 - `/thread <id>`
 - `/mode`
 - `/mode auto`
 - `/mode plan`
 - `/mode react`
+- `/rewrite`
+- `/rewrite auto`
+- `/rewrite on`
+- `/rewrite off`
 - `/init`
 - `/exit`
 - `/quit`
 
 其他任意输入都会作为 prompt 发给 agent。
+
+## 工作区切换
+
+交互模式下现在支持直接切换工作区，无需退出 CLI：
+
+```text
+/workspace
+/workspace e:\Projects\AnotherProject
+```
+
+切换后：
+
+- 当前 `workspace_root` 会更新
+- Runtime 会在下一次 prompt 时重新初始化
+- 当前 thread id 与模式设置会保留
+
+## 输入提示词改写
+
+当前 CLI 新增了一层输入提示词改写功能，用于在真正发给 agent 之前补充运行上下文，让任务更稳地命中当前工作模式和工作区约束。
+
+支持三种模式：
+
+- `auto`：默认。必要时自动补充 runtime 上下文
+- `on`：总是改写
+- `off`：完全关闭
+
+交互模式下可以切换：
+
+```text
+/rewrite auto
+/rewrite on
+/rewrite off
+```
+
+单次命令模式下可以指定：
+
+```powershell
+python -m runtime.host.app --workspace e:\Projects\CardAgent --prompt-rewrite auto --prompt "检查目录"
+python -m runtime.host.app --workspace e:\Projects\CardAgent --prompt-rewrite on --prompt "新建一个 test 文件夹"
+```
+
+## 写操作审批
+
+当前 CLI 已支持对需要审批的写操作在终端内进行恢复执行。
+
+当任务触发以下工具时，CLI 会先显示审批请求，再等待你输入决定：
+
+- `write_text_file`
+- `replace_text_in_file`
+- `make_directory`
+- `move_path`
+- `delete_path`
+- `run_command`
+
+当前交互式审批支持：
+
+- `approve`
+- `reject`
+
+如果不审批就直接恢复不了，Agent 会停在中断状态；现在这条恢复链路已经在 CLI 中补齐，因此多轮对话下的写操作不会再错误回落到上一轮结果。
+
+## 调用失败兜底与防干扰
+
+当前 CLI 已增加两层保护，用于处理运行中被打断的工具调用：
+
+- 如果检测到类似 `Tool call ... was cancelled - another message came in before it could be completed.` 的结果，Runtime 会把它识别为线程干扰，而不是最终答案
+- Runtime 会自动在隔离的重试线程里重跑当前这一轮，尽量避开历史残留消息污染
+
+交互层也增加了运行状态保护：
+
+- 当前轮执行尚未结束时，不会接受新的同会话输入去抢占运行中的线程
+- 终端里会显示 `Runtime: detected cancelled tool calls; retrying in isolated turn`
+
+## 命令执行说明
+
+`run_command` 当前支持受控的 Windows 目录前缀写法，例如：
+
+```text
+cd runtime && python --version
+cd /d E:\Projects\CardAgent && npm run build
+```
+
+执行规则：
+
+- 会先解析前置 `cd`
+- 会校验目标目录必须仍在当前 workspace 内
+- 然后在该目录下执行后续命令
+
+如果命令失败，CLI 现在会优先返回更明确的受控错误，例如：
+
+- 目标目录超出当前 workspace
+- 工作目录不存在
+- 可执行文件不在 PATH 中
+
+## Windows 路径兜底
+
+当前 Runtime 已对 Windows 绝对路径和扩展路径前缀做统一规范化处理，例如：
+
+- `E:\Projects\webtest\src\styles.css`
+- `\\?\E:\Projects\webtest\src\styles.css`
+
+这两种形式现在都会被识别为同一个工作区内路径，避免出现“明明在工作区内却被误判为 outside workspace”的错误。
 
 ## 标准工作模式
 
@@ -92,6 +200,14 @@ python -m runtime.host.app --workspace e:\Projects\CardAgent --mode react --prom
 - `terminal`：默认格式。适合终端直接查看，会把模式、计划、步骤执行、工具调用、反思和最终结果按块状结构输出。
 - `markdown`：适合复制到 Markdown 文档、Issue、PR 评论或知识库，会输出 `# / ## / ###` 结构化内容。
 - `plain`：只输出最终回答正文，适合脚本调用或重定向。
+
+另外，CLI 现在统一采用更清晰的文本块格式：
+
+- 启动时显示 `Session` 面板
+- prompt 改写时显示 `Prompt Rewrite` 面板
+- 审批时显示 `Approval Required` 面板
+- runtime 初始化时显示 `Runtime` 面板
+- 切换工作区时显示 `Workspace Switched` 面板
 
 ### 终端格式
 
