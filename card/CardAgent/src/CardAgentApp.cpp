@@ -3,9 +3,13 @@
 #include <WiFi.h>
 #include <SPI.h>
 
+#include <cstdio>
+
 namespace {
 
 constexpr int kTextCellsWide         = 28;
+constexpr const char* kPttMimeTypeMuLaw = "audio/g711-ulaw;rate=8000;channels=1";
+constexpr const char* kPttMimeTypePcm16 = "audio/pcm-s16le";
 
 constexpr int kSdSpiSckPin  = 40;
 constexpr int kSdSpiMisoPin = 39;
@@ -31,6 +35,63 @@ std::string joinPath(const std::string& left, const std::string& right)
         return "/" + right;
     }
     return left + "/" + right;
+}
+
+uint8_t pcm16ToMuLawSample(int16_t sample)
+{
+    constexpr int16_t kBias = 0x84;
+    constexpr int16_t kClip = 32635;
+    static const uint8_t kExponentLookup[256] = {
+        0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    };
+
+    uint8_t sign = 0;
+    if (sample < 0) {
+        sign = 0x80;
+        sample = static_cast<int16_t>(-sample);
+        if (sample < 0) {
+            sample = kClip;
+        }
+    }
+    if (sample > kClip) {
+        sample = kClip;
+    }
+
+    sample = static_cast<int16_t>(sample + kBias);
+    const uint8_t exponent = kExponentLookup[(sample >> 7) & 0xFF];
+    const uint8_t mantissa = static_cast<uint8_t>((sample >> (exponent + 3)) & 0x0F);
+    return static_cast<uint8_t>(~(sign | (exponent << 4) | mantissa));
+}
+
+int16_t muLawToPcm16Sample(uint8_t value)
+{
+    value = static_cast<uint8_t>(~value);
+    const int sign = value & 0x80;
+    const int exponent = (value >> 4) & 0x07;
+    const int mantissa = value & 0x0F;
+    int sample = ((mantissa << 3) + 0x84) << exponent;
+    sample -= 0x84;
+    return static_cast<int16_t>(sign ? -sample : sample);
+}
+
+bool isMimeTypeMuLaw(const std::string& mimeType)
+{
+    return mimeType.rfind("audio/g711-ulaw", 0) == 0 || mimeType.rfind("audio/basic", 0) == 0;
 }
 
 }  // namespace
@@ -65,6 +126,7 @@ void CardAgentApp::createCanvas()
 void CardAgentApp::setupAudioStack()
 {
     pttBuffer_.reset(new int16_t[kPttBufferSamples]);
+    pttEncodedBuffer_.reserve(kPttBufferSamples);
     ensureMicReady();
 }
 
@@ -112,6 +174,11 @@ void CardAgentApp::beginPtt()
         return;
     }
     pttSamplesCaptured_ = 0;
+    pttEncodedBuffer_.clear();
+    if (!transport_.beginAudioStream("ptt.ulaw", kPttMimeTypeMuLaw, kPttSampleRate, 1)) {
+        setStatus("语音流初始化失败", 1000);
+        return;
+    }
     pttActive_ = true;
     setStatus("PTT 发送中...", 400);
 }
@@ -119,6 +186,9 @@ void CardAgentApp::beginPtt()
 void CardAgentApp::continuePttCapture()
 {
     if (!pttActive_ || pttBuffer_ == nullptr || !micReady_) {
+        return;
+    }
+    if (!transport_.canAcceptAudioStreamChunk()) {
         return;
     }
     if (pttSamplesCaptured_ >= kPttBufferSamples) {
@@ -129,10 +199,17 @@ void CardAgentApp::continuePttCapture()
     const size_t remaining = kPttBufferSamples - pttSamplesCaptured_;
     const size_t chunk = std::min(kPttChunkSamples, remaining);
     if (M5Cardputer.Mic.record(pttBuffer_.get() + pttSamplesCaptured_, chunk, kPttSampleRate)) {
-        pttSamplesCaptured_ += chunk;
+        pttEncodedBuffer_.assign(chunk, 0);
+        for (size_t i = 0; i < chunk; ++i) {
+            pttEncodedBuffer_[i] = pcm16ToMuLawSample(pttBuffer_[pttSamplesCaptured_ + i]);
+        }
+        if (transport_.sendAudioStreamChunk(pttEncodedBuffer_.data(), pttEncodedBuffer_.size())) {
+            pttSamplesCaptured_ += chunk;
+        }
     } else if (!M5Cardputer.Mic.isEnabled()) {
         pttActive_ = false;
         setStatus("录音中断", 900);
+        transport_.endAudioStream();
         ensureMicReady();
     }
 }
@@ -169,21 +246,18 @@ void CardAgentApp::endPttAndSend()
     pttActive_ = false;
 
     if (pttSamplesCaptured_ == 0 || pttBuffer_ == nullptr) {
+        transport_.endAudioStream();
         ensureMicReady();
         return;
     }
 
-    if (!transport_.bleConnected() || !transport_.sessionReady() || transport_.audioSendInProgress()) {
+    if (!transport_.bleConnected() || !transport_.sessionReady()) {
         setStatus("语音发送不可用", 1000);
+        transport_.endAudioStream();
         ensureMicReady();
         return;
     }
-
-    transport_.sendAudio(
-        "ptt.raw",
-        reinterpret_cast<const uint8_t*>(pttBuffer_.get()),
-        pttSamplesCaptured_ * sizeof(int16_t),
-        "audio/pcm-s16le");
+    transport_.endAudioStream();
     setStatus("PTT 已发送", 900);
     playPttSentTone();
     ensureMicReady();
@@ -204,12 +278,33 @@ void CardAgentApp::playIncomingAudio()
     playPttReceiveTone();
     ensureSpeakerReady();
     if (speakerReady_) {
-        const int16_t* samples = reinterpret_cast<const int16_t*>(message.data.data());
-        const size_t sampleCount = message.data.size() / sizeof(int16_t);
-        M5Cardputer.Speaker.playRaw(samples, sampleCount, kPttSampleRate, false, 1, 0, true);
-        while (M5Cardputer.Speaker.isPlaying()) {
-            M5Cardputer.update();
-            delay(1);
+        if (isMimeTypeMuLaw(message.mimeType)) {
+            std::vector<int16_t> decodedSamples(message.data.size());
+            for (size_t i = 0; i < message.data.size(); ++i) {
+                decodedSamples[i] = muLawToPcm16Sample(message.data[i]);
+            }
+            M5Cardputer.Speaker.playRaw(
+                decodedSamples.data(),
+                decodedSamples.size(),
+                kPttSampleRate,
+                false,
+                1,
+                0,
+                true);
+            while (M5Cardputer.Speaker.isPlaying()) {
+                M5Cardputer.update();
+                delay(1);
+            }
+        } else if (message.mimeType == kPttMimeTypePcm16 || message.mimeType == "audio/wav") {
+            const int16_t* samples = reinterpret_cast<const int16_t*>(message.data.data());
+            const size_t sampleCount = message.data.size() / sizeof(int16_t);
+            M5Cardputer.Speaker.playRaw(samples, sampleCount, kPttSampleRate, false, 1, 0, true);
+            while (M5Cardputer.Speaker.isPlaying()) {
+                M5Cardputer.update();
+                delay(1);
+            }
+        } else {
+            setStatus("语音格式不支持", 1000);
         }
         M5Cardputer.Speaker.end();
         speakerReady_ = false;
@@ -229,13 +324,18 @@ void CardAgentApp::updatePtt()
         ensureMicReady();
     }
 
-    if (M5Cardputer.BtnA.wasPressed()) {
+    const bool pttPressed = M5Cardputer.BtnA.isPressed();
+    const bool pttPressedEdge = pttPressed && !pttButtonDown_;
+    const bool pttReleasedEdge = !pttPressed && pttButtonDown_;
+    pttButtonDown_ = pttPressed;
+
+    if (pttPressedEdge) {
         beginPtt();
     }
-    if (pttActive_ && M5Cardputer.BtnA.isPressed()) {
+    if (pttActive_ && pttPressed) {
         continuePttCapture();
     }
-    if (pttActive_ && M5Cardputer.BtnA.wasReleased()) {
+    if (pttActive_ && pttReleasedEdge) {
         endPttAndSend();
     }
 }
@@ -312,7 +412,7 @@ void CardAgentApp::pollIncomingMessages()
     }
 
     if (transport_.pairingInProgress() && transport_.hasBlePasskey() && millis() - lastPairingHintMs_ >= 250) {
-        showHomeOverlayHint("BLE配对码 " + std::to_string(transport_.blePasskey()), 500);
+        showHomeOverlayHint("BLE配对码 " + formatBlePasskey(transport_.blePasskey()), 500);
         lastPairingHintMs_ = millis();
     }
 }
@@ -696,9 +796,11 @@ void CardAgentApp::updateBleSettings(const FrameInput& input)
         transport_.setAdvertising(!transport_.advertisingEnabled());
         setStatus(transport_.advertisingEnabled() ? "BLE 广播已开启" : "BLE 广播已停止");
     } else if (blePageIndex_ == 2) {
-        if (transport_.bleConnected()) {
+        if (transport_.bleConnected() && transport_.sessionReady()) {
             transport_.sendMessage("cardagent-probe");
             setStatus("已发送 BLE 测试包");
+        } else if (transport_.bleConnected()) {
+            setStatus("BLE 会话尚未就绪");
         } else {
             setStatus("当前没有 BLE 连接");
         }
@@ -829,6 +931,13 @@ std::string CardAgentApp::wifiAuthLabel(uint8_t authMode) const
         default:
             return "OTHER";
     }
+}
+
+std::string CardAgentApp::formatBlePasskey(uint32_t passkey) const
+{
+    char buffer[7] = {0};
+    snprintf(buffer, sizeof(buffer), "%06lu", static_cast<unsigned long>(passkey % 1000000UL));
+    return std::string(buffer);
 }
 
 std::string CardAgentApp::statusFooterText(const char* hint) const
@@ -1131,7 +1240,9 @@ void CardAgentApp::drawBleSettings()
     drawSelectableRow(
         ui_.metrics().statusBarHeight + 70,
         "Link status",
-        transport_.bleConnected() ? (transport_.bleAuthenticated() ? "AUTH" : "PAIRING") : "IDLE",
+        transport_.bleConnected()
+            ? (transport_.sessionReady() ? "READY" : (transport_.bleAuthenticated() ? "AUTH" : "PAIRING"))
+            : "IDLE",
         blePageIndex_ == 2);
     drawSelectableRow(ui_.metrics().statusBarHeight + 88, "Back", "menu", blePageIndex_ == 3);
 
@@ -1146,16 +1257,26 @@ void CardAgentApp::drawBleSettings()
 
     canvas_.setCursor(8, ui_.metrics().statusBarHeight + 144);
     canvas_.print("Passkey: ");
-    if (transport_.hasBlePasskey()) {
-        canvas_.print(transport_.blePasskey());
+    if (transport_.pairingInProgress() && transport_.hasBlePasskey()) {
+        canvas_.print(formatBlePasskey(transport_.blePasskey()).c_str());
+    } else if (transport_.bleAuthenticated()) {
+        canvas_.print("verified");
     } else {
-        canvas_.print("waiting");
+        canvas_.print(transport_.pairingInProgress() ? "waiting" : "idle");
     }
 
     if (transport_.pairingInProgress() && transport_.hasBlePasskey()) {
         canvas_.setTextColor(TFT_YELLOW, ui_.theme().surface);
         canvas_.setCursor(8, ui_.metrics().statusBarHeight + 160);
         canvas_.print("Input code on host now");
+    } else if (transport_.bleAuthenticated() && !transport_.sessionReady()) {
+        canvas_.setTextColor(TFT_YELLOW, ui_.theme().surface);
+        canvas_.setCursor(8, ui_.metrics().statusBarHeight + 160);
+        canvas_.print("Auth OK, waiting session");
+    } else if (transport_.sessionReady()) {
+        canvas_.setTextColor(TFT_GREENYELLOW, ui_.theme().surface);
+        canvas_.setCursor(8, ui_.metrics().statusBarHeight + 160);
+        canvas_.print("Link ready for business");
     }
 }
 

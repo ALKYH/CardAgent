@@ -14,6 +14,8 @@
 namespace {
 
 constexpr uint32_t kStaticPasskey = 123456;
+constexpr uint32_t kAdvertiseRestartDelayMs = 900;
+constexpr uint32_t kPostAuthHelloDelayMs = 180;
 
 template <typename T>
 std::string toStringValue(T value)
@@ -64,6 +66,11 @@ public:
 
     void onAuthenticationComplete(esp_ble_auth_cmpl_t result) override
     {
+        Serial.printf(
+            "[BLE] auth complete success=%d mode=%u reason=0x%02X\n",
+            result.success ? 1 : 0,
+            static_cast<unsigned>(result.auth_mode),
+            static_cast<unsigned>(result.fail_reason));
         if (TransportManager::instance() != nullptr) {
             TransportManager::instance()->onBleAuthenticated(result.success);
         }
@@ -71,7 +78,10 @@ public:
 
     bool onConfirmPIN(uint32_t pin) override
     {
-        return pin == kStaticPasskey;
+        if (TransportManager::instance() != nullptr) {
+            TransportManager::instance()->onBlePasskey(pin);
+        }
+        return true;
     }
 };
 
@@ -102,6 +112,8 @@ void TransportManager::begin(const char* deviceName, bool bleEnabled)
     instance_ = this;
     bleEnabled_ = bleEnabled;
     advertisingEnabled_ = bleEnabled;
+    advertisingRestartPending_ = false;
+    lastAdvertiseAttemptMs_ = 0;
     localPeerId_ = std::string(deviceName) + "-card";
 
     BLEDevice::init(deviceName);
@@ -111,12 +123,14 @@ void TransportManager::begin(const char* deviceName, bool bleEnabled)
     BLEDevice::setSecurityCallbacks(new TransportBleSecurityCallbacks());
 
     auto* security = new BLESecurity();
-    security->setAuthenticationMode(ESP_LE_AUTH_BOND);
+    security->setStaticPIN(kStaticPasskey);
+    // setStaticPIN() rewrites auth mode/capability internally, so restore the
+    // exact pairing requirements we want afterwards.
+    security->setAuthenticationMode(ESP_LE_AUTH_REQ_SC_MITM_BOND);
     security->setCapability(ESP_IO_CAP_OUT);
     security->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
     security->setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
     security->setKeySize(16);
-    security->setStaticPIN(kStaticPasskey);
 
     bleServer_ = BLEDevice::createServer();
     bleServer_->setCallbacks(new TransportBleServerCallbacks());
@@ -162,6 +176,19 @@ void TransportManager::enqueueAudio(ReceivedAudioMessage&& message)
 
 void TransportManager::parseIncomingPayload(const std::string& payload, bool fromBle)
 {
+    if (fromBle && !payload.empty()) {
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(payload.data());
+        const size_t size = payload.size();
+        if (size >= kStreamPacketHeaderSize &&
+            static_cast<uint8_t>(bytes[0]) == kStreamPacketMagic0 &&
+            static_cast<uint8_t>(bytes[1]) == kStreamPacketMagic1) {
+            ++bleRxCount_;
+            lastBleRxMs_ = millis();
+            handleBinaryAudioPacket(bytes, size);
+            return;
+        }
+    }
+
     std::string* currentBuffer = fromBle ? &bleRxBuffer_ : &serialBuffer_;
     for (char c : payload) {
         if (c == '\r') {
@@ -219,6 +246,10 @@ void TransportManager::handleProtocolLine(const std::string& line, bool fromBle)
         handleAudioChunk(parts);
     } else if (type == "AUDIO_END") {
         handleAudioEnd(parts);
+    } else if (type == "AUDIO_STREAM_BEGIN") {
+        handleAudioStreamBegin(parts);
+    } else if (type == "AUDIO_STREAM_END") {
+        handleAudioStreamEnd(parts);
     }
 }
 
@@ -232,19 +263,78 @@ void TransportManager::sendBleChunked(const std::string& text, bool reliable)
     while (offset < text.size()) {
         const size_t chunk = std::min(kBleChunkSize, text.size() - offset);
         bleTx_->setValue(reinterpret_cast<uint8_t*>(const_cast<char*>(text.data() + offset)), chunk);
-        if (reliable) {
-            bleTx_->indicate();
-        } else {
-            bleTx_->notify();
-        }
+        // The transport already has frame-level ACK/retry, so use notifications
+        // for all payloads to stay compatible with hosts that only enable NOTIFY.
+        bleTx_->notify();
         offset += chunk;
-        delay(reliable ? 16 : 8);
+        delay(reliable ? 4 : 2);
+    }
+}
+
+void TransportManager::handleBinaryAudioPacket(const uint8_t* packet, size_t size)
+{
+    if (packet == nullptr || size < kStreamPacketHeaderSize) {
+        return;
+    }
+    if (packet[0] != kStreamPacketMagic0 || packet[1] != kStreamPacketMagic1) {
+        return;
+    }
+    if (packet[2] != kStreamPacketVersion || packet[3] != kStreamPacketTypeAudioData) {
+        return;
+    }
+
+    const uint32_t sequence = (static_cast<uint32_t>(packet[4]) << 8) | static_cast<uint32_t>(packet[5]);
+    const size_t payloadSize = (static_cast<size_t>(packet[6]) << 8) | static_cast<size_t>(packet[7]);
+    if (size < kStreamPacketHeaderSize + payloadSize) {
+        return;
+    }
+
+    for (auto& entry : pendingIncomingAudio_) {
+        PendingIncomingAudio& pending = entry.second;
+        if (!pending.streamMode) {
+            continue;
+        }
+        if (sequence < pending.nextSequence) {
+            return;
+        }
+        if (sequence > pending.nextSequence) {
+            const size_t gap = static_cast<size_t>(sequence - pending.nextSequence);
+            pending.data.insert(pending.data.end(), gap * payloadSize, 0xFF);
+            pending.nextSequence = sequence;
+        }
+        pending.data.insert(
+            pending.data.end(),
+            packet + kStreamPacketHeaderSize,
+            packet + kStreamPacketHeaderSize + payloadSize);
+        ++pending.nextSequence;
+        lastAudioRxMs_ = millis();
+        return;
+    }
+}
+
+void TransportManager::sendBleBytes(const uint8_t* data, size_t size, bool reliable)
+{
+    if (!bleConnected_ || bleTx_ == nullptr || data == nullptr || size == 0 || !bleEnabled_) {
+        return;
+    }
+
+    size_t offset = 0;
+    while (offset < size) {
+        const size_t chunk = std::min(kBleChunkSize, size - offset);
+        bleTx_->setValue(const_cast<uint8_t*>(data + offset), chunk);
+        bleTx_->notify();
+        offset += chunk;
+        delay(reliable ? 4 : 2);
     }
 }
 
 bool TransportManager::sendFrameNow(OutboundFrame& frame)
 {
-    sendBleChunked(frame.line + "\n", frame.requiresAck);
+    if (frame.isBinary) {
+        sendBleBytes(frame.binaryPayload.data(), frame.binaryPayload.size(), frame.requiresAck);
+    } else {
+        sendBleChunked(frame.line + "\n", frame.requiresAck);
+    }
     frame.lastSentMs = millis();
     frame.attempts = static_cast<uint8_t>(frame.attempts + 1);
     lastTxMs_ = frame.lastSentMs;
@@ -252,16 +342,65 @@ bool TransportManager::sendFrameNow(OutboundFrame& frame)
     return true;
 }
 
-void TransportManager::queueFrame(const std::string& line, bool requiresAck, bool priority)
+void TransportManager::queueFrame(const std::string& line, bool requiresAck, bool priority, bool isAudioChunk)
 {
     OutboundFrame frame;
     frame.frameId = splitFrame(line)[1];
     frame.line = line;
     frame.requiresAck = requiresAck;
+    frame.isAudioChunk = isAudioChunk;
     if (priority) {
         outboundQueue_.push_front(std::move(frame));
     } else {
         outboundQueue_.push_back(std::move(frame));
+    }
+}
+
+void TransportManager::queueBinaryFrame(
+    const uint8_t* data,
+    size_t size,
+    bool requiresAck,
+    bool priority,
+    bool isAudioChunk)
+{
+    if (data == nullptr || size == 0) {
+        return;
+    }
+    if (isAudioChunk) {
+        size_t queuedAudioFrames = 0;
+        for (const auto& frame : outboundQueue_) {
+            if (frame.isBinary && frame.isAudioChunk) {
+                ++queuedAudioFrames;
+            }
+        }
+        if (queuedAudioFrames >= kMaxQueuedAudioBinaryFrames) {
+            return;
+        }
+    }
+
+    OutboundFrame frame;
+    frame.frameId = "bin-" + nextRequestId();
+    frame.binaryPayload.assign(data, data + size);
+    frame.requiresAck = requiresAck;
+    frame.isBinary = true;
+    frame.isAudioChunk = isAudioChunk;
+    if (priority) {
+        outboundQueue_.push_front(std::move(frame));
+    } else {
+        outboundQueue_.push_back(std::move(frame));
+    }
+}
+
+void TransportManager::queueControlFrame(const std::string& line, bool priority)
+{
+    OutboundFrame frame;
+    frame.frameId = splitFrame(line)[1];
+    frame.line = line;
+    frame.requiresAck = false;
+    if (priority) {
+        controlQueue_.push_front(std::move(frame));
+    } else {
+        controlQueue_.push_back(std::move(frame));
     }
 }
 
@@ -275,7 +414,7 @@ void TransportManager::queueHello(bool priority)
 void TransportManager::queueAck(const std::string& ackedFrameId)
 {
     const std::string line = buildFrame("ACK", {ackedFrameId});
-    queueFrame(line, false, true);
+    queueControlFrame(line, true);
 }
 
 void TransportManager::queueNextOutboundAudioFrame()
@@ -300,7 +439,8 @@ void TransportManager::queueNextOutboundAudioFrame()
     }
 
     if (pendingOutboundAudio_.stage == OutboundAudioStage::Chunks) {
-        if (pendingOutboundAudio_.offset < pendingOutboundAudio_.size) {
+        uint8_t queued = 0;
+        while (pendingOutboundAudio_.offset < pendingOutboundAudio_.size && queued < kMaxAudioBurstFrames) {
             const size_t chunkSize =
                 std::min(kAudioChunkBytes, pendingOutboundAudio_.size - pendingOutboundAudio_.offset);
             const std::string encoded =
@@ -313,10 +453,15 @@ void TransportManager::queueNextOutboundAudioFrame()
                         toStringValue(pendingOutboundAudio_.sequence),
                         encoded,
                     }),
+                false,
+                false,
                 true);
             pendingOutboundAudio_.offset += chunkSize;
             ++pendingOutboundAudio_.sequence;
             lastAudioTxMs_ = millis();
+            ++queued;
+        }
+        if (pendingOutboundAudio_.offset < pendingOutboundAudio_.size) {
             return;
         }
         pendingOutboundAudio_.stage = OutboundAudioStage::Finalizing;
@@ -342,6 +487,17 @@ void TransportManager::serviceOutboundQueue()
         return;
     }
 
+    if (!bleAuthenticated_) {
+        return;
+    }
+
+    if (!controlQueue_.empty()) {
+        OutboundFrame frame = controlQueue_.front();
+        controlQueue_.pop_front();
+        sendFrameNow(frame);
+        return;
+    }
+
     if (inflightActive_) {
         if (millis() - inflightFrame_.lastSentMs < kAckTimeoutMs) {
             return;
@@ -351,16 +507,14 @@ void TransportManager::serviceOutboundQueue()
             sessionReady_ = false;
             helloQueued_ = false;
             peerId_.clear();
-            bleRxBuffer_.clear();
-            queueHello(true);
+            if (bleAuthenticated_) {
+                bleRxBuffer_.clear();
+                queueHello(true);
+            }
             return;
         }
         sendFrameNow(inflightFrame_);
         return;
-    }
-
-    if (!sessionReady_ && !helloQueued_) {
-        queueHello(true);
     }
 
     if (outboundQueue_.empty() && pendingOutboundAudio_.active()) {
@@ -371,12 +525,23 @@ void TransportManager::serviceOutboundQueue()
         return;
     }
 
-    OutboundFrame frame = outboundQueue_.front();
-    outboundQueue_.pop_front();
-    sendFrameNow(frame);
-    if (frame.requiresAck) {
-        inflightFrame_ = frame;
-        inflightActive_ = true;
+    uint8_t burstCount = 0;
+    while (!outboundQueue_.empty()) {
+        OutboundFrame frame = outboundQueue_.front();
+        outboundQueue_.pop_front();
+        sendFrameNow(frame);
+        if (frame.requiresAck) {
+            inflightFrame_ = frame;
+            inflightActive_ = true;
+            return;
+        }
+        if (!frame.isAudioChunk) {
+            return;
+        }
+        ++burstCount;
+        if (burstCount >= kMaxAudioBurstFrames) {
+            return;
+        }
     }
 }
 
@@ -410,20 +575,96 @@ void TransportManager::sendAudio(
         return;
     }
 
-    if (pendingOutboundAudio_.active()) {
+    if (!beginAudioStream(filename, mimeType, 8000, 1)) {
         return;
     }
 
-    pendingOutboundAudio_.streamId = nextRequestId();
-    pendingOutboundAudio_.filename = encodeBase64(filename.empty() ? "audio.raw" : filename);
-    pendingOutboundAudio_.mimeType = encodeBase64(mimeType);
-    pendingOutboundAudio_.data = data;
-    pendingOutboundAudio_.size = size;
-    pendingOutboundAudio_.offset = 0;
-    pendingOutboundAudio_.sequence = 0;
-    pendingOutboundAudio_.stage = OutboundAudioStage::Begin;
+    size_t offset = 0;
+    while (offset < size) {
+        const size_t chunkSize = std::min(kAudioChunkBytes, size - offset);
+        if (!sendAudioStreamChunk(data + offset, chunkSize)) {
+            break;
+        }
+        offset += chunkSize;
+    }
+    endAudioStream();
+}
+
+bool TransportManager::beginAudioStream(
+    const std::string& filename,
+    const std::string& mimeType,
+    uint32_t sampleRate,
+    uint8_t channels)
+{
+    if (!bleConnected_ || !sessionReady_ || outboundStreamActive_) {
+        return false;
+    }
+    outboundStreamAudio_.streamId = nextRequestId();
+    outboundStreamAudio_.filename = filename.empty() ? "audio.raw" : filename;
+    outboundStreamAudio_.mimeType = mimeType;
+    outboundStreamAudio_.sampleRate = sampleRate;
+    outboundStreamAudio_.channels = channels;
+    outboundStreamSequence_ = 0;
+    outboundStreamBytes_ = 0;
+    outboundStreamActive_ = true;
+    queueFrame(
+        buildFrame(
+            "AUDIO_STREAM_BEGIN",
+            {
+                outboundStreamAudio_.streamId,
+                encodeBase64(outboundStreamAudio_.filename),
+                encodeBase64(outboundStreamAudio_.mimeType),
+                toStringValue(sampleRate),
+                toStringValue(channels),
+            }),
+        true);
+    return true;
+}
+
+bool TransportManager::sendAudioStreamChunk(const uint8_t* data, size_t size)
+{
+    if (!outboundStreamActive_ || data == nullptr || size == 0) {
+        return false;
+    }
+    if (!canAcceptAudioStreamChunk()) {
+        return false;
+    }
+    std::vector<uint8_t> packet(kStreamPacketHeaderSize + size, 0);
+    packet[0] = kStreamPacketMagic0;
+    packet[1] = kStreamPacketMagic1;
+    packet[2] = kStreamPacketVersion;
+    packet[3] = kStreamPacketTypeAudioData;
+    packet[4] = static_cast<uint8_t>((outboundStreamSequence_ >> 8) & 0xFF);
+    packet[5] = static_cast<uint8_t>(outboundStreamSequence_ & 0xFF);
+    packet[6] = static_cast<uint8_t>((size >> 8) & 0xFF);
+    packet[7] = static_cast<uint8_t>(size & 0xFF);
+    memcpy(packet.data() + kStreamPacketHeaderSize, data, size);
+    queueBinaryFrame(packet.data(), packet.size(), false, false, true);
+    ++outboundStreamSequence_;
+    outboundStreamBytes_ += size;
     lastAudioTxMs_ = millis();
-    queueNextOutboundAudioFrame();
+    return true;
+}
+
+bool TransportManager::endAudioStream()
+{
+    if (!outboundStreamActive_) {
+        return false;
+    }
+    queueFrame(
+        buildFrame(
+            "AUDIO_STREAM_END",
+            {
+                outboundStreamAudio_.streamId,
+                toStringValue(outboundStreamBytes_),
+                toStringValue(outboundStreamSequence_),
+            }),
+        true);
+    outboundStreamActive_ = false;
+    outboundStreamSequence_ = 0;
+    outboundStreamBytes_ = 0;
+    outboundStreamAudio_ = StreamAudioMetadata{};
+    return true;
 }
 
 bool TransportManager::popIncoming(std::string& message)
@@ -450,9 +691,11 @@ bool TransportManager::popIncomingAudio(ReceivedAudioMessage& message)
 
 void TransportManager::startAdvertising()
 {
-    if (bleServer_ != nullptr) {
+    if (bleServer_ != nullptr && !bleConnected_) {
         Serial.println("[BLE] start advertising");
         BLEDevice::startAdvertising();
+        advertisingRestartPending_ = false;
+        lastAdvertiseAttemptMs_ = millis();
     }
 }
 
@@ -469,6 +712,7 @@ void TransportManager::setBleEnabled(bool enabled)
     bleEnabled_ = enabled;
     if (!bleEnabled_) {
         stopAdvertising();
+        advertisingRestartPending_ = false;
         sessionReady_ = false;
         bleAuthenticated_ = false;
         pairingInProgress_ = false;
@@ -477,7 +721,11 @@ void TransportManager::setBleEnabled(bool enabled)
     }
 
     advertisingEnabled_ = true;
-    startAdvertising();
+    advertisingRestartPending_ = true;
+    lastAdvertiseAttemptMs_ = millis();
+    if (!bleConnected_) {
+        startAdvertising();
+    }
 }
 
 void TransportManager::setAdvertising(bool enabled)
@@ -485,12 +733,18 @@ void TransportManager::setAdvertising(bool enabled)
     advertisingEnabled_ = enabled;
     if (!bleEnabled_) {
         stopAdvertising();
+        advertisingRestartPending_ = false;
         return;
     }
 
     if (advertisingEnabled_) {
-        startAdvertising();
+        advertisingRestartPending_ = !bleConnected_;
+        lastAdvertiseAttemptMs_ = millis();
+        if (!bleConnected_) {
+            startAdvertising();
+        }
     } else {
+        advertisingRestartPending_ = false;
         stopAdvertising();
     }
 }
@@ -595,6 +849,20 @@ bool TransportManager::audioSendInProgress() const
     return pendingOutboundAudio_.active();
 }
 
+bool TransportManager::canAcceptAudioStreamChunk() const
+{
+    if (!bleConnected_ || !bleAuthenticated_ || !sessionReady_ || !bleEnabled_) {
+        return false;
+    }
+    size_t queuedAudioFrames = 0;
+    for (const auto& frame : outboundQueue_) {
+        if (frame.isBinary && frame.isAudioChunk) {
+            ++queuedAudioFrames;
+        }
+    }
+    return queuedAudioFrames < kMaxQueuedAudioBinaryFrames;
+}
+
 void TransportManager::onBleConnected()
 {
     Serial.println("[BLE] connected");
@@ -604,6 +872,14 @@ void TransportManager::onBleConnected()
     helloQueued_ = false;
     pairingInProgress_ = true;
     hasBlePasskey_ = false;
+    advertisingRestartPending_ = false;
+    inflightActive_ = false;
+    controlQueue_.clear();
+    outboundQueue_.clear();
+    pendingIncomingAudio_.clear();
+    pendingOutboundAudio_.clear();
+    bleRxBuffer_.clear();
+    peerId_.clear();
 }
 
 void TransportManager::onBleDisconnected()
@@ -617,11 +893,18 @@ void TransportManager::onBleDisconnected()
     hasBlePasskey_ = false;
     blePasskey_ = 0;
     inflightActive_ = false;
+    controlQueue_.clear();
     outboundQueue_.clear();
     pendingIncomingAudio_.clear();
     pendingOutboundAudio_.clear();
     bleRxBuffer_.clear();
     peerId_.clear();
+    if (bleEnabled_ && advertisingEnabled_) {
+        advertisingRestartPending_ = true;
+        lastAdvertiseAttemptMs_ = millis();
+    } else {
+        advertisingRestartPending_ = false;
+    }
 }
 
 void TransportManager::onBleAuthenticated(bool success)
@@ -632,7 +915,8 @@ void TransportManager::onBleAuthenticated(bool success)
     if (success) {
         hasBlePasskey_ = false;
         blePasskey_ = 0;
-        queueHello(true);
+        helloQueued_ = false;
+        lastAdvertiseAttemptMs_ = millis();
     } else {
         sessionReady_ = false;
         helloQueued_ = false;
@@ -792,6 +1076,7 @@ void TransportManager::handleAudioBegin(const std::vector<std::string>& parts)
     pending.streamId = parts[3];
     pending.filename = decodeBase64ToString(parts[4]);
     pending.mimeType = decodeBase64ToString(parts[5]);
+    pending.expectedSize = static_cast<size_t>(strtoul(parts[6].c_str(), nullptr, 10));
     pending.nextSequence = 0;
     pendingIncomingAudio_[pending.streamId] = std::move(pending);
     queueAck(parts[1]);
@@ -814,7 +1099,6 @@ void TransportManager::handleAudioChunk(const std::vector<std::string>& parts)
     std::vector<uint8_t> bytes = decodeBase64ToBytes(parts[5]);
     it->second.data.insert(it->second.data.end(), bytes.begin(), bytes.end());
     ++it->second.nextSequence;
-    queueAck(parts[1]);
 }
 
 void TransportManager::handleAudioEnd(const std::vector<std::string>& parts)
@@ -832,6 +1116,51 @@ void TransportManager::handleAudioEnd(const std::vector<std::string>& parts)
     message.filename = it->second.filename;
     message.mimeType = it->second.mimeType;
     message.data = std::move(it->second.data);
+    if (it->second.expectedSize != 0 && message.data.size() > it->second.expectedSize) {
+        message.data.resize(it->second.expectedSize);
+    }
+    message.receivedAtMs = millis();
+    lastAudioRxMs_ = message.receivedAtMs;
+    pendingIncomingAudio_.erase(it);
+    enqueueAudio(std::move(message));
+    queueAck(parts[1]);
+}
+
+void TransportManager::handleAudioStreamBegin(const std::vector<std::string>& parts)
+{
+    if (parts.size() < 8) {
+        return;
+    }
+    PendingIncomingAudio pending;
+    pending.streamId = parts[3];
+    pending.filename = decodeBase64ToString(parts[4]);
+    pending.mimeType = decodeBase64ToString(parts[5]);
+    pending.expectedSize = 0;
+    pending.nextSequence = 0;
+    pending.streamMode = true;
+    pendingIncomingAudio_[pending.streamId] = std::move(pending);
+    queueAck(parts[1]);
+}
+
+void TransportManager::handleAudioStreamEnd(const std::vector<std::string>& parts)
+{
+    if (parts.size() < 6) {
+        return;
+    }
+    auto it = pendingIncomingAudio_.find(parts[3]);
+    if (it == pendingIncomingAudio_.end()) {
+        return;
+    }
+
+    const size_t expectedSize = static_cast<size_t>(strtoul(parts[4].c_str(), nullptr, 10));
+    ReceivedAudioMessage message;
+    message.streamId = it->second.streamId;
+    message.filename = it->second.filename;
+    message.mimeType = it->second.mimeType;
+    message.data = std::move(it->second.data);
+    if (expectedSize != 0 && message.data.size() > expectedSize) {
+        message.data.resize(expectedSize);
+    }
     message.receivedAtMs = millis();
     lastAudioRxMs_ = message.receivedAtMs;
     pendingIncomingAudio_.erase(it);
@@ -869,10 +1198,15 @@ void TransportManager::update()
         serialBuffer_.push_back(c);
     }
 
-    if (!bleConnected_ && bleWasConnected_ && bleEnabled_ && advertisingEnabled_) {
-        if (millis() - lastAdvertiseAttemptMs_ > 500) {
+    if (!bleConnected_ && advertisingRestartPending_ && bleEnabled_ && advertisingEnabled_) {
+        if (millis() - lastAdvertiseAttemptMs_ >= kAdvertiseRestartDelayMs) {
             startAdvertising();
-            lastAdvertiseAttemptMs_ = millis();
+        }
+    }
+
+    if (bleConnected_ && bleAuthenticated_ && !sessionReady_ && !helloQueued_) {
+        if (millis() - lastAdvertiseAttemptMs_ >= kPostAuthHelloDelayMs) {
+            queueHello(true);
         }
     }
 

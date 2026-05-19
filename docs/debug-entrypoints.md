@@ -143,7 +143,46 @@ cardagent-debug --service ble-handshake-test --list-devices
 cardagent-debug --service ble-echo
 ```
 
-### 3.6 `ble-asr-sim`
+### 3.6 `ble-voice-bridge`
+
+真实 BLE 双向语音桥。
+
+用途：
+
+- 接收 Card 端 PTT 语音
+- 自动保存为本地 WAV
+- 可选自动在 PC 端播放
+- 可选调用 Groq ASR 将 Card 语音转成文本
+- 可选把 ASR 文本结果通过 BLE 文本消息回发给 Card
+- 可选把本地 `wav` / `pcm` / `ulaw` 语音文件发回 Card 自动播放
+- 可选调用 Groq TTS 把文本合成为语音并下发给 Card 播放
+
+额外参数：
+
+- `--device-name <name>`
+- `--device-address <addr>`
+- `--scan-timeout <seconds>`
+- `--runtime-seconds <seconds>`
+- `--audio-path <path>`：连接后自动发给 Card 的本地音频文件
+- `--tts-text <text>`：连接后调用 TTS 并发给 Card
+- `--language <code>`：ASR 语言提示
+- `--prompt <text>`：ASR 提示词
+
+示例：
+
+```bash
+cardagent-debug --service ble-voice-bridge
+cardagent-debug --service ble-voice-bridge --audio-path runtime/data/cache/demo.wav
+cardagent-debug --service ble-voice-bridge --tts-text "你好，这里是 CardAgent。"
+```
+
+说明：
+
+- 默认使用较轻量的 `G.711 μ-law, 8kHz, mono` 作为 BLE 语音负载
+- 接收到的语音会保存到 `runtime/data/cache/ble_voice`
+- 默认会对 Card 上行语音调用 Groq ASR，并把结果文本回发到 Card
+
+### 3.7 `ble-asr-sim`
 
 本地模拟“语音帧经 BLE 协议发送并触发 ASR”的过程，不要求真实 BLE 设备。
 
@@ -159,7 +198,7 @@ cardagent-debug --service ble-echo
 cardagent-debug --service ble-asr-sim --audio-path demo.wav
 ```
 
-### 3.7 `ble-asr-bridge`
+### 3.8 `ble-asr-bridge`
 
 真实 BLE ASR bridge，接收 BLE 音频帧，调用 Groq ASR，再把文本通过 BLE 回发。
 
@@ -186,6 +225,7 @@ cardagent-debug --service ble-asr-bridge
 - `cardagent-debug`
 - `cardagent-ble-handshake-test`
 - `cardagent-ble-echo`
+- `cardagent-ble-voice-bridge`
 - `cardagent-groq-asr-test`
 - `cardagent-groq-tts-test`
 - `cardagent-ble-asr-sim`

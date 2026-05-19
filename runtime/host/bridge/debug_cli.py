@@ -22,7 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--service",
-        choices=["runtime", "asr", "tts", "ble-handshake-test", "ble-echo", "ble-asr-sim", "ble-asr-bridge"],
+        choices=["runtime", "asr", "tts", "ble-handshake-test", "ble-echo", "ble-voice-bridge", "ble-asr-sim", "ble-asr-bridge"],
         default="runtime",
         help="Which service to start.",
     )
@@ -47,6 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Runtime prompt rewrite mode.",
     )
     parser.add_argument("--audio-path", type=Path, default=None, help="Audio file for ASR/simulation.")
+    parser.add_argument("--tts-text", type=str, default=None, help="Text to synthesize and send over BLE voice bridge.")
     parser.add_argument(
         "--text",
         type=str,
@@ -130,6 +131,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.runtime_seconds > 0:
             ble_args.extend(["--runtime-seconds", str(args.runtime_seconds)])
         return ble_echo_main(ble_args)
+
+    if args.service == "ble-voice-bridge":
+        from runtime.host.bridge.ble_voice_bridge import main as ble_voice_bridge_main
+
+        ble_args = ["--name", args.device_name, "--scan-timeout", str(args.scan_timeout)]
+        if args.device_address:
+            ble_args.extend(["--address", args.device_address])
+        if args.audio_path:
+            ble_args.extend(["--audio-path", str(args.audio_path.expanduser().resolve())])
+        if args.tts_text:
+            ble_args.extend(["--tts-text", args.tts_text])
+        if args.runtime_seconds > 0:
+            ble_args.extend(["--runtime-seconds", str(args.runtime_seconds)])
+        if args.language:
+            ble_args.extend(["--language", args.language])
+        if args.prompt:
+            ble_args.extend(["--prompt", args.prompt])
+        if args.model:
+            ble_args.extend(["--asr-model", args.model])
+            ble_args.extend(["--tts-model", args.model])
+        if args.voice:
+            ble_args.extend(["--voice", args.voice])
+        return ble_voice_bridge_main(ble_args)
 
     if args.service == "ble-handshake-test":
         from runtime.host.bridge.ble_handshake_test import main as ble_handshake_main

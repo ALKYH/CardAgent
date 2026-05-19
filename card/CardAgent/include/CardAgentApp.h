@@ -85,13 +85,16 @@ private:
     std::vector<std::string> textViewerLines_;
     int textViewerScrollIndex_      = 0;
     SmoothValue textViewerScroll_;
-    static constexpr size_t kPttSampleRate = 16000;
-    static constexpr size_t kPttChunkSamples = 240;
+    static constexpr size_t kPttSampleRate = 8000;
+    static constexpr size_t kPttChunkSamples = 160;
     static constexpr size_t kPttMaxSeconds = 4;
     static constexpr size_t kPttBufferSamples = kPttSampleRate * kPttMaxSeconds;
     std::unique_ptr<int16_t[]> pttBuffer_;
+    std::vector<uint8_t> pttEncodedBuffer_;
     size_t pttSamplesCaptured_      = 0;
+    size_t pttFlushChunkSamples_    = 160;
     bool pttActive_                 = false;
+    bool pttButtonDown_             = false;
     bool micReady_                  = false;
     bool speakerReady_              = false;
     bool playingIncomingAudio_      = false;
@@ -168,5 +171,6 @@ private:
 
     std::string statusFooterText(const char* hint) const;
     std::string wifiAuthLabel(uint8_t authMode) const;
+    std::string formatBlePasskey(uint32_t passkey) const;
     const char* onOffLabel(bool enabled) const;
 };
