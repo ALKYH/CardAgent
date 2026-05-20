@@ -24,11 +24,9 @@ runtime/host/audit/models.py
 runtime/host/audit/store.py
 runtime/host/bridge/__init__.py
 runtime/host/bridge/audio_codec.py
-runtime/host/bridge/ble_asr_bridge.py
 runtime/host/bridge/ble_echo.py
 runtime/host/bridge/ble_handshake_test.py
 runtime/host/bridge/ble_session.py
-runtime/host/bridge/ble_speech.py
 runtime/host/bridge/ble_voice_bridge.py
 runtime/host/bridge/debug_cli.py
 runtime/host/bridge/groq_asr.py

@@ -4,6 +4,7 @@
 #include "M5Cardputer.h"
 
 #include <string>
+#include <vector>
 
 namespace UiText {
 
@@ -11,6 +12,8 @@ size_t utf8CharLength(uint8_t lead);
 int displayCells(const std::string& text);
 std::string trimToCells(const std::string& text, int maxCells, char ellipsis = '~');
 std::string trimWithOffset(const std::string& text, int startCell, int maxCells);
+int marqueeOffsetForText(const std::string& text, int viewCells, uint32_t nowMs, uint32_t seedMs = 0);
+std::vector<std::string> wrapToCells(const std::string& text, int maxCells);
 void popBack(std::string& text);
 
 }  // namespace UiText
@@ -130,8 +133,13 @@ public:
 
     void drawStatusBar(const char* title, const UiStatusBarState& state);
     void drawPageFrame(const std::string& title, const std::string& footerText);
-    void drawListRow(int y, const std::string& label, const std::string& value, bool selected);
-    void drawMetricLine(int y, const std::string& label, const std::string& value);
+    void drawListRow(int y, const std::string& label, const std::string& value, bool selected, uint32_t now = 0);
+    void drawMetricLine(
+        int y,
+        const std::string& label,
+        const std::string& value,
+        bool focused = false,
+        uint32_t now = 0);
     void drawOverlayNotice(const std::string& text);
     void drawScrollingText(
         int x,

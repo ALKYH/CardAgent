@@ -22,8 +22,6 @@ cardagent-ble-echo = "runtime.host.bridge.ble_echo:main"
 cardagent-ble-voice-bridge = "runtime.host.bridge.ble_voice_bridge:main"
 cardagent-groq-asr-test = "runtime.host.bridge.groq_asr:main"
 cardagent-groq-tts-test = "runtime.host.bridge.groq_tts:main"
-cardagent-ble-asr-sim = "runtime.host.bridge.ble_speech:main"
-cardagent-ble-asr-bridge = "runtime.host.bridge.ble_asr_bridge:main"
 
 [build-system]
 requires = ["setuptools>=68", "wheel"]

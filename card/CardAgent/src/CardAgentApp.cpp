@@ -2,6 +2,8 @@
 
 #include <WiFi.h>
 #include <SPI.h>
+#include <esp_heap_caps.h>
+#include <esp_wifi.h>
 
 #include <cstdio>
 
@@ -10,6 +12,9 @@ namespace {
 constexpr int kTextCellsWide         = 28;
 constexpr const char* kPttMimeTypeMuLaw = "audio/g711-ulaw;rate=8000;channels=1";
 constexpr const char* kPttMimeTypePcm16 = "audio/pcm-s16le";
+constexpr int kPageListVisibleRows   = 4;
+constexpr int kTextViewerVisibleRows = 4;
+constexpr int kAboutVisibleRows      = 4;
 
 constexpr int kSdSpiSckPin  = 40;
 constexpr int kSdSpiMisoPin = 39;
@@ -94,6 +99,73 @@ bool isMimeTypeMuLaw(const std::string& mimeType)
     return mimeType.rfind("audio/g711-ulaw", 0) == 0 || mimeType.rfind("audio/basic", 0) == 0;
 }
 
+int clampScrollStart(int requested, int itemCount, int visibleRows)
+{
+    if (visibleRows <= 0 || itemCount <= visibleRows) {
+        return 0;
+    }
+    const int maxStart = itemCount - visibleRows;
+    if (requested < 0) {
+        return 0;
+    }
+    if (requested > maxStart) {
+        return maxStart;
+    }
+    return requested;
+}
+
+bool directWifiScan(std::vector<WifiNetworkInfo>& networks, esp_err_t& errorCode)
+{
+    wifi_scan_config_t config = {};
+    config.show_hidden = false;
+    config.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    config.scan_time.active.min = 100;
+    config.scan_time.active.max = 180;
+
+    errorCode = esp_wifi_scan_start(&config, true);
+    if (errorCode != ESP_OK) {
+        return false;
+    }
+
+    uint16_t apCount = 0;
+    errorCode = esp_wifi_scan_get_ap_num(&apCount);
+    if (errorCode != ESP_OK) {
+        return false;
+    }
+
+    if (apCount == 0) {
+        return true;
+    }
+
+    std::vector<wifi_ap_record_t> records(apCount);
+    uint16_t recordCount = apCount;
+    errorCode = esp_wifi_scan_get_ap_records(&recordCount, records.data());
+    if (errorCode != ESP_OK) {
+        return false;
+    }
+
+    networks.reserve(recordCount);
+    for (uint16_t i = 0; i < recordCount; ++i) {
+        WifiNetworkInfo info;
+        info.ssid = reinterpret_cast<const char*>(records[i].ssid);
+        info.rssi = records[i].rssi;
+        info.channel = records[i].primary;
+        info.authMode = static_cast<uint8_t>(records[i].authmode);
+        networks.push_back(info);
+    }
+    return true;
+}
+
+void logWifiHeapState(const char* stage)
+{
+    Serial.printf(
+        "[WiFi] %s heap=%u internal=%u largest=%u\n",
+        stage,
+        static_cast<unsigned>(ESP.getFreeHeap()),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+}
+
 }  // namespace
 
 void CardAgentApp::setup()
@@ -103,19 +175,21 @@ void CardAgentApp::setup()
     Serial.begin(115200);
 
     settingsStore_.begin();
-    settings_ = settingsStore_.load();
+    mountSdCard();
+    settings_ = settingsStore_.load(settingsStorage());
+    wifiPasswordDraft_ = settings_.wifiPassword;
 
     createCanvas();
-    applySettings();
     setupAudioStack();
     transport_.begin("CardAgent", settings_.bleEnabled);
-    mountSdCard();
+    applySettings();
     refreshFileEntries();
     beginBootSequence();
 }
 
 void CardAgentApp::createCanvas()
 {
+    canvas_.setColorDepth(8);
     canvas_.createSprite(M5Cardputer.Display.width(), M5Cardputer.Display.height());
     canvas_.setFont(&fonts::efontCN_16);
     canvas_.setTextSize(1);
@@ -125,9 +199,14 @@ void CardAgentApp::createCanvas()
 
 void CardAgentApp::setupAudioStack()
 {
-    pttBuffer_.reset(new int16_t[kPttBufferSamples]);
-    pttEncodedBuffer_.reserve(kPttBufferSamples);
     ensureMicReady();
+}
+
+void CardAgentApp::releasePttBuffers()
+{
+    pttBuffer_.reset();
+    pttEncodedBuffer_.clear();
+    pttEncodedBuffer_.shrink_to_fit();
 }
 
 void CardAgentApp::ensureMicReady()
@@ -161,12 +240,22 @@ void CardAgentApp::ensureSpeakerReady()
 
 void CardAgentApp::beginPtt()
 {
-    if (pttActive_ || pttBuffer_ == nullptr) {
+    if (pttActive_) {
         return;
     }
-    if (!transport_.bleEnabled() || !transport_.bleConnected() || !transport_.sessionReady()) {
-        setStatus("BLE语音链路未就绪", 1100);
+    if (!transport_.networkAudioReady()) {
+        setStatus("网络语音链路未就绪", 1100);
         return;
+    }
+    if (pttBuffer_ == nullptr) {
+        pttBuffer_.reset(new int16_t[kPttBufferSamples]);
+        if (pttBuffer_ == nullptr) {
+            setStatus("PTT 缓冲申请失败", 1000);
+            return;
+        }
+    }
+    if (pttEncodedBuffer_.capacity() < kPttBufferSamples) {
+        pttEncodedBuffer_.reserve(kPttBufferSamples);
     }
     ensureMicReady();
     if (!micReady_ || !M5Cardputer.Mic.isEnabled()) {
@@ -214,6 +303,34 @@ void CardAgentApp::continuePttCapture()
     }
 }
 
+void CardAgentApp::playSystemToneStep(uint16_t frequency, uint16_t durationMs, uint16_t pauseMs, bool stopAfter)
+{
+    if (!speakerReady_) {
+        return;
+    }
+
+    M5Cardputer.Speaker.tone(frequency, durationMs);
+    const uint32_t startedAt = millis();
+    while (millis() - startedAt < durationMs) {
+        M5Cardputer.update();
+        delay(1);
+    }
+
+    if (stopAfter) {
+        M5Cardputer.Speaker.stop();
+    }
+
+    if (pauseMs == 0) {
+        return;
+    }
+
+    const uint32_t pauseStartedAt = millis();
+    while (millis() - pauseStartedAt < pauseMs) {
+        M5Cardputer.update();
+        delay(1);
+    }
+}
+
 void CardAgentApp::playPttSentTone()
 {
     if (pttActive_ || playingIncomingAudio_) {
@@ -223,19 +340,29 @@ void CardAgentApp::playPttSentTone()
     if (!speakerReady_) {
         return;
     }
-    M5Cardputer.Speaker.tone(1800, 45);
-    delay(10);
-    M5Cardputer.Speaker.tone(1100, 70, 0, false);
+    // 对讲机松开发送的“嘀-嘟”收尾音。
+    playSystemToneStep(1950, 28, 12);
+    playSystemToneStep(1320, 86, 0, false);
+    M5Cardputer.Speaker.stop();
+    M5Cardputer.Speaker.end();
+    speakerReady_ = false;
 }
 
 void CardAgentApp::playPttReceiveTone()
 {
+    if (pttActive_ || playingIncomingAudio_) {
+        return;
+    }
     ensureSpeakerReady();
     if (!speakerReady_) {
         return;
     }
-    M5Cardputer.Speaker.tone(1100, 40);
-    M5Cardputer.Speaker.tone(1800, 40, 0, false);
+    // 收到消息时的短促双提示音，偏对讲机风格。
+    playSystemToneStep(1040, 26, 14);
+    playSystemToneStep(1560, 36, 0, false);
+    M5Cardputer.Speaker.stop();
+    M5Cardputer.Speaker.end();
+    speakerReady_ = false;
 }
 
 void CardAgentApp::endPttAndSend()
@@ -251,7 +378,7 @@ void CardAgentApp::endPttAndSend()
         return;
     }
 
-    if (!transport_.bleConnected() || !transport_.sessionReady()) {
+    if (!transport_.networkAudioReady()) {
         setStatus("语音发送不可用", 1000);
         transport_.endAudioStream();
         ensureMicReady();
@@ -260,6 +387,7 @@ void CardAgentApp::endPttAndSend()
     transport_.endAudioStream();
     setStatus("PTT 已发送", 900);
     playPttSentTone();
+    releasePttBuffers();
     ensureMicReady();
 }
 
@@ -377,18 +505,19 @@ void CardAgentApp::applySettings()
     transport_.setBleEnabled(settings_.bleEnabled);
 
     if (settings_.wifiEnabled) {
-        WiFi.mode(WIFI_STA);
-        WiFi.disconnect();
+        transport_.configureWifi(settings_.preferredSsid, settings_.wifiPassword);
     } else {
-        WiFi.mode(WIFI_OFF);
-        WiFi.disconnect(true, false);
+        transport_.setWifiAutoConnectEnabled(true);
+        transport_.clearWifiConfiguration();
+        wifiRuntimeReady_ = false;
+        WiFi.disconnect(false, false);
         wifiNetworks_.clear();
     }
 }
 
 void CardAgentApp::saveSettings()
 {
-    settingsStore_.save(settings_);
+    settingsStore_.save(settings_, settingsStorage());
     applySettings();
 }
 
@@ -407,8 +536,15 @@ void CardAgentApp::showHomeOverlayHint(const std::string& text, uint32_t duratio
 void CardAgentApp::pollIncomingMessages()
 {
     std::string message;
+    bool receivedTextMessage = false;
     while (transport_.popIncoming(message)) {
         appendChat(message, false);
+        receivedTextMessage = true;
+    }
+
+    if (receivedTextMessage) {
+        playPttReceiveTone();
+        setStatus("收到新消息", 1200);
     }
 
     if (transport_.pairingInProgress() && transport_.hasBlePasskey() && millis() - lastPairingHintMs_ >= 250) {
@@ -445,6 +581,11 @@ void CardAgentApp::popUtf8(std::string& text)
     UiText::popBack(text);
 }
 
+fs::FS* CardAgentApp::settingsStorage()
+{
+    return sdMounted_ ? static_cast<fs::FS*>(&SD) : nullptr;
+}
+
 void CardAgentApp::mountSdCard()
 {
     SPI.begin(kSdSpiSckPin, kSdSpiMisoPin, kSdSpiMosiPin, kSdSpiCsPin);
@@ -455,6 +596,8 @@ void CardAgentApp::refreshFileEntries()
 {
     fileEntries_.clear();
     fileEntryDir_.clear();
+    fileEntries_.shrink_to_fit();
+    fileEntryDir_.shrink_to_fit();
 
     if (!sdMounted_) {
         filePanelTitle_ = "SD unavailable";
@@ -462,6 +605,7 @@ void CardAgentApp::refreshFileEntries()
         fileEntryDir_.push_back(false);
         fileSelectionIndex_ = 0;
         fileScroll_.setImmediate(0.0f);
+        fileCursor_.setImmediate(0.0f);
         filePathMarquee_.reset(filePanelTitle_, 18);
         return;
     }
@@ -473,6 +617,7 @@ void CardAgentApp::refreshFileEntries()
         fileEntryDir_.push_back(false);
         fileSelectionIndex_ = 0;
         fileScroll_.setImmediate(0.0f);
+        fileCursor_.setImmediate(0.0f);
         filePathMarquee_.reset(filePanelTitle_, 18);
         return;
     }
@@ -497,7 +642,7 @@ void CardAgentApp::refreshFileEntries()
     }
 
     fileCursor_.setImmediate(static_cast<float>(fileSelectionIndex_));
-    fileScroll_.setImmediate(static_cast<float>(std::max(0, fileSelectionIndex_ - 3)));
+    syncSelectionScroll(fileSelectionIndex_, static_cast<int>(fileEntries_.size()), 5, fileScroll_, true);
     filePathMarquee_.reset(filePanelTitle_, 18);
 }
 
@@ -544,6 +689,7 @@ void CardAgentApp::openSelectedFileEntry()
 void CardAgentApp::openTextViewer(const std::string& path)
 {
     textViewerLines_.clear();
+    textViewerLines_.shrink_to_fit();
     textViewerScrollIndex_ = 0;
     textViewerScroll_.setImmediate(0.0f);
     textViewerTitle_ = path;
@@ -562,14 +708,16 @@ void CardAgentApp::openTextViewer(const std::string& path)
             continue;
         }
         if (c == '\n') {
-            textViewerLines_.push_back(currentLine);
+            const std::vector<std::string> wrapped = UiText::wrapToCells(currentLine, 27);
+            textViewerLines_.insert(textViewerLines_.end(), wrapped.begin(), wrapped.end());
             currentLine.clear();
             continue;
         }
         currentLine.push_back(c);
     }
     if (!currentLine.empty()) {
-        textViewerLines_.push_back(currentLine);
+        const std::vector<std::string> wrapped = UiText::wrapToCells(currentLine, 27);
+        textViewerLines_.insert(textViewerLines_.end(), wrapped.begin(), wrapped.end());
     }
     if (textViewerLines_.empty()) {
         textViewerLines_.push_back("<empty file>");
@@ -600,18 +748,87 @@ void CardAgentApp::navigateToParentDirectory()
 void CardAgentApp::scanWifiNetworks()
 {
     if (!settings_.wifiEnabled) {
-        setStatus("Wi-Fi 当前已关闭");
+        setStatus("Wi-Fi 当前已关闭", 1500);
+        return;
+    }
+    if (pttActive_ || playingIncomingAudio_) {
+        setStatus("语音处理中，暂时无法扫描", 1500);
         return;
     }
 
-    statusText_ = "扫描 Wi-Fi 中...";
-    renderCurrentScreen(millis());
-    delay(30);
+    setStatus("Wi-Fi 扫描中...", 60000);
+    releasePttBuffers();
+    logWifiHeapState("before scan");
+    const uint32_t freeInternalHeap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const uint32_t largestInternalBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (freeInternalHeap < 96 * 1024 || largestInternalBlock < 32 * 1024) {
+        setStatus("内存不足，无法启动 Wi-Fi 扫描", 2200);
+        Serial.printf(
+            "[WiFi] skip scan for low memory internal=%u largest=%u\n",
+            static_cast<unsigned>(freeInternalHeap),
+            static_cast<unsigned>(largestInternalBlock));
+        return;
+    }
 
     wifiNetworks_.clear();
-    WiFi.mode(WIFI_STA);
-    WiFi.disconnect();
-    const int networkCount = WiFi.scanNetworks();
+    wifiNetworkPopupVisible_ = false;
+    wifiNetworkPopupIndex_ = 0;
+    const bool restoreAutoConnect = transport_.wifiAutoConnectEnabled();
+    transport_.setWifiAutoConnectEnabled(false);
+    const auto restoreWifiState = [this, restoreAutoConnect]() {
+        transport_.setWifiAutoConnectEnabled(restoreAutoConnect);
+        if (restoreAutoConnect) {
+            transport_.ensureWifiConnected();
+        }
+    };
+    Serial.printf(
+        "[WiFi] pre-scan mode=%d status=%d auto=%d runtime=%d\n",
+        static_cast<int>(WiFi.getMode()),
+        static_cast<int>(WiFi.status()),
+        restoreAutoConnect ? 1 : 0,
+        wifiRuntimeReady_ ? 1 : 0);
+    if (!wifiRuntimeReady_) {
+        WiFi.persistent(false);
+        if (!WiFi.mode(WIFI_STA)) {
+            restoreWifiState();
+            setStatus("Wi-Fi 初始化失败", 1800);
+            logWifiHeapState("mode failed");
+            return;
+        }
+        WiFi.setSleep(false);
+        wifiRuntimeReady_ = true;
+    } else {
+        if (!WiFi.mode(WIFI_STA)) {
+            restoreWifiState();
+            setStatus("Wi-Fi 初始化失败", 1800);
+            logWifiHeapState("mode failed");
+            return;
+        }
+        WiFi.setSleep(false);
+    }
+    WiFi.disconnect(false, false);
+    delay(100);
+    WiFi.scanDelete();
+    const int networkCount = WiFi.scanNetworks(/*async=*/false, /*hidden=*/false);
+
+    if (networkCount == WIFI_SCAN_RUNNING) {
+        WiFi.scanDelete();
+        restoreWifiState();
+        setStatus("扫描仍在进行，请稍后重试", 1800);
+        return;
+    }
+    if (networkCount == WIFI_SCAN_FAILED) {
+        Serial.printf(
+            "[WiFi] scan failed mode=%d status=%d auto=%d\n",
+            static_cast<int>(WiFi.getMode()),
+            static_cast<int>(WiFi.status()),
+            restoreAutoConnect ? 1 : 0);
+        WiFi.scanDelete();
+        restoreWifiState();
+        logWifiHeapState("scan failed");
+        setStatus("Wi-Fi 扫描失败", 1800);
+        return;
+    }
     for (int i = 0; i < networkCount; ++i) {
         WifiNetworkInfo info;
         info.ssid     = WiFi.SSID(i).c_str();
@@ -621,7 +838,71 @@ void CardAgentApp::scanWifiNetworks()
         wifiNetworks_.push_back(info);
     }
     WiFi.scanDelete();
-    setStatus("扫描完成: " + std::to_string(wifiNetworks_.size()) + " 个网络", 1800);
+    restoreWifiState();
+    if (wifiNetworks_.empty()) {
+        setStatus("扫描完成，未发现网络", 2200);
+        return;
+    }
+
+    wifiNetworkPopupVisible_ = true;
+    wifiNetworkPopupIndex_ = 0;
+    setStatus("扫描完成: " + std::to_string(wifiNetworks_.size()) + " 个网络", 2200);
+}
+
+void CardAgentApp::openWifiNetworkPopup()
+{
+    if (wifiNetworks_.empty()) {
+        setStatus("暂无扫描结果，请先扫描", 1800);
+        return;
+    }
+
+    wifiNetworkPopupVisible_ = true;
+    if (wifiNetworkPopupIndex_ >= static_cast<int>(wifiNetworks_.size())) {
+        wifiNetworkPopupIndex_ = 0;
+    }
+    setStatus("选择网络并按 Enter 连接", 1800);
+}
+
+void CardAgentApp::closeWifiNetworkPopup()
+{
+    wifiNetworkPopupVisible_ = false;
+}
+
+void CardAgentApp::selectWifiNetwork(int networkIndex)
+{
+    if (networkIndex < 0 || networkIndex >= static_cast<int>(wifiNetworks_.size())) {
+        return;
+    }
+
+    settings_.preferredSsid = wifiNetworks_[networkIndex].ssid;
+    settings_.wifiPassword = wifiPasswordDraft_;
+    saveSettings();
+    closeWifiNetworkPopup();
+
+    if (settings_.preferredSsid.empty()) {
+        setStatus("已选择隐藏网络", 1800);
+        return;
+    }
+
+    if (!wifiRuntimeReady_) {
+        WiFi.persistent(false);
+        WiFi.mode(WIFI_STA);
+        WiFi.setSleep(false);
+        wifiRuntimeReady_ = true;
+    }
+
+    if (!settings_.wifiEnabled) {
+        settings_.wifiEnabled = true;
+        saveSettings();
+    } else if (!settings_.wifiPassword.empty()) {
+        applySettings();
+    }
+
+    if (settings_.wifiPassword.empty()) {
+        setStatus("已选择网络，请先输入密码", 2200);
+    } else {
+        setStatus("正在连接 " + UiText::trimToCells(settings_.preferredSsid, 10), 2200);
+    }
 }
 
 void CardAgentApp::setActiveHomePanel(HomePanel panel)
@@ -661,6 +942,10 @@ void CardAgentApp::updateBootLog(uint32_t now)
     }
 
     if (bootCompletedMs_ != 0 && now - bootCompletedMs_ > 700) {
+        bootEntries_.clear();
+        bootEntries_.shrink_to_fit();
+        visibleBootEntries_.clear();
+        visibleBootEntries_.shrink_to_fit();
         screen_          = AppScreen::Terminal;
         screenStartedMs_ = now;
         setActiveHomePanel(HomePanel::Chat);
@@ -710,7 +995,7 @@ void CardAgentApp::updateTerminal(const FrameInput& input)
         if (input.down && fileSelectionIndex_ < static_cast<int>(fileEntries_.size()) - 1) {
             ++fileSelectionIndex_;
         }
-        fileScroll_.setTarget(static_cast<float>(std::max(0, fileSelectionIndex_ - 3)));
+        syncSelectionScroll(fileSelectionIndex_, static_cast<int>(fileEntries_.size()), 5, fileScroll_);
 
         if (input.left || input.backspace) {
             navigateToParentDirectory();
@@ -724,6 +1009,9 @@ void CardAgentApp::updateTerminal(const FrameInput& input)
 void CardAgentApp::updateTextViewer(const FrameInput& input)
 {
     if (input.menu || input.left || input.backspace) {
+        textViewerLines_.clear();
+        textViewerLines_.shrink_to_fit();
+        textViewerTitle_.clear();
         screen_ = AppScreen::Terminal;
         screenStartedMs_ = millis();
         return;
@@ -735,7 +1023,11 @@ void CardAgentApp::updateTextViewer(const FrameInput& input)
     if (input.down && textViewerScrollIndex_ < static_cast<int>(textViewerLines_.size()) - 1) {
         ++textViewerScrollIndex_;
     }
-    textViewerScroll_.setTarget(static_cast<float>(textViewerScrollIndex_));
+    syncSelectionScroll(
+        textViewerScrollIndex_,
+        static_cast<int>(textViewerLines_.size()),
+        kTextViewerVisibleRows,
+        textViewerScroll_);
     textViewerScroll_.update(0.22f);
 }
 
@@ -748,6 +1040,12 @@ void CardAgentApp::updateSettingsMenu(const FrameInput& input)
     if (input.down) {
         settingsMenuIndex_ = (settingsMenuIndex_ + 1) % (maxIndex + 1);
     }
+    syncSelectionScroll(
+        settingsMenuIndex_,
+        static_cast<int>(sizeof(kMenuItems) / sizeof(kMenuItems[0])),
+        kPageListVisibleRows,
+        settingsMenuScroll_);
+    settingsMenuScroll_.update(0.22f);
     if (input.menu || input.left) {
         screen_ = AppScreen::Terminal;
         return;
@@ -772,13 +1070,15 @@ void CardAgentApp::updateSettingsMenu(const FrameInput& input)
 
 void CardAgentApp::updateBleSettings(const FrameInput& input)
 {
-    const int maxIndex = 3;
+    const int maxIndex = 8;
     if (input.up) {
         blePageIndex_ = (blePageIndex_ - 1 + maxIndex + 1) % (maxIndex + 1);
     }
     if (input.down) {
         blePageIndex_ = (blePageIndex_ + 1) % (maxIndex + 1);
     }
+    syncSelectionScroll(blePageIndex_, maxIndex + 1, kPageListVisibleRows, blePageScroll_);
+    blePageScroll_.update(0.22f);
     if (input.menu || input.left) {
         screen_ = AppScreen::SettingsMenu;
         return;
@@ -811,41 +1111,87 @@ void CardAgentApp::updateBleSettings(const FrameInput& input)
 
 void CardAgentApp::updateWifiSettings(const FrameInput& input)
 {
-    const int dynamicLastIndex = 3 + static_cast<int>(wifiNetworks_.size());
+    if (wifiNetworkPopupVisible_) {
+        const int networkCount = static_cast<int>(wifiNetworks_.size());
+        if (networkCount <= 0) {
+            closeWifiNetworkPopup();
+            return;
+        }
+
+        if (input.up) {
+            wifiNetworkPopupIndex_ = (wifiNetworkPopupIndex_ - 1 + networkCount) % networkCount;
+        }
+        if (input.down) {
+            wifiNetworkPopupIndex_ = (wifiNetworkPopupIndex_ + 1) % networkCount;
+        }
+        if (input.menu || input.left || input.backspace) {
+            closeWifiNetworkPopup();
+            setStatus("已取消选择网络", 1200);
+            return;
+        }
+        if (input.confirm || input.right) {
+            selectWifiNetwork(wifiNetworkPopupIndex_);
+        }
+        return;
+    }
+
+    const int maxIndex = 7;
     if (input.up) {
-        wifiPageIndex_ = (wifiPageIndex_ - 1 + dynamicLastIndex + 1) % (dynamicLastIndex + 1);
+        wifiPageIndex_ = (wifiPageIndex_ - 1 + maxIndex + 1) % (maxIndex + 1);
     }
     if (input.down) {
-        wifiPageIndex_ = (wifiPageIndex_ + 1) % (dynamicLastIndex + 1);
+        wifiPageIndex_ = (wifiPageIndex_ + 1) % (maxIndex + 1);
     }
+    syncSelectionScroll(wifiPageIndex_, maxIndex + 1, kPageListVisibleRows, wifiPageScroll_);
+    wifiPageScroll_.update(0.22f);
     if (input.menu || input.left) {
         screen_ = AppScreen::SettingsMenu;
         return;
     }
 
     if (!(input.confirm || input.right)) {
+        if (wifiPageIndex_ == 3) {
+            if (input.backspace && !wifiPasswordDraft_.empty()) {
+                popUtf8(wifiPasswordDraft_);
+            }
+            if (!input.text.empty() && wifiPasswordDraft_.size() < 63) {
+                for (char c : input.text) {
+                    if (wifiPasswordDraft_.size() < 63) {
+                        wifiPasswordDraft_.push_back(c);
+                    }
+                }
+            }
+        }
         return;
     }
 
     if (wifiPageIndex_ == 0) {
         settings_.wifiEnabled = !settings_.wifiEnabled;
         saveSettings();
+        if (settings_.wifiEnabled) {
+            scanWifiNetworks();
+        } else {
+            wifiRuntimeReady_ = false;
+            wifiNetworks_.clear();
+            wifiNetworks_.shrink_to_fit();
+        }
         setStatus(settings_.wifiEnabled ? "Wi-Fi 已开启" : "Wi-Fi 已关闭");
     } else if (wifiPageIndex_ == 1) {
         scanWifiNetworks();
     } else if (wifiPageIndex_ == 2) {
-        settings_.preferredSsid.clear();
+        openWifiNetworkPopup();
+    } else if (wifiPageIndex_ == 3) {
+        settings_.wifiPassword = wifiPasswordDraft_;
         saveSettings();
-        setStatus("已清空首选网络");
-    } else if (wifiPageIndex_ == dynamicLastIndex) {
-        screen_ = AppScreen::SettingsMenu;
-    } else {
-        const int networkIndex = wifiPageIndex_ - 3;
-        if (networkIndex >= 0 && networkIndex < static_cast<int>(wifiNetworks_.size())) {
-            settings_.preferredSsid = wifiNetworks_[networkIndex].ssid;
-            saveSettings();
-            setStatus("已保存首选网络");
-        }
+        setStatus(settings_.wifiPassword.empty() ? "Wi-Fi 密码已清空" : "Wi-Fi 密码已保存");
+    } else if (wifiPageIndex_ == 4) {
+        settings_.preferredSsid.clear();
+        settings_.wifiPassword.clear();
+        wifiPasswordDraft_.clear();
+        wifiNetworks_.clear();
+        wifiNetworks_.shrink_to_fit();
+        saveSettings();
+        setStatus("已清空网络配置");
     }
 }
 
@@ -858,6 +1204,8 @@ void CardAgentApp::updateDisplaySettings(const FrameInput& input)
     if (input.down) {
         displayPageIndex_ = (displayPageIndex_ + 1) % (maxIndex + 1);
     }
+    syncSelectionScroll(displayPageIndex_, maxIndex + 1, kPageListVisibleRows, displayPageScroll_);
+    displayPageScroll_.update(0.22f);
     if (input.menu || input.left) {
         if (displayPageIndex_ == 0 && input.left) {
             settings_.brightness = settings_.brightness > 40 ? settings_.brightness - 10 : 30;
@@ -903,7 +1251,16 @@ void CardAgentApp::updateAboutScreen(const FrameInput& input)
 {
     if (input.menu || input.left || input.confirm || input.right) {
         screen_ = AppScreen::SettingsMenu;
+        return;
     }
+    if (input.up && aboutScrollIndex_ > 0) {
+        --aboutScrollIndex_;
+    }
+    if (input.down && aboutScrollIndex_ < 6) {
+        ++aboutScrollIndex_;
+    }
+    syncSelectionScroll(aboutScrollIndex_, 7, kAboutVisibleRows, aboutScroll_);
+    aboutScroll_.update(0.22f);
 }
 
 const char* CardAgentApp::onOffLabel(bool enabled) const
@@ -957,9 +1314,9 @@ void CardAgentApp::drawPageFrame(const char* title, const char* hint)
 }
 
 void CardAgentApp::drawSelectableRow(
-    int y, const std::string& label, const std::string& value, bool selected)
+    int y, const std::string& label, const std::string& value, bool selected, uint32_t now)
 {
-    ui_.drawListRow(y, label, value, selected);
+    ui_.drawListRow(y, label, value, selected, now);
 }
 
 void CardAgentApp::drawHomeOverlayHint()
@@ -983,6 +1340,54 @@ void CardAgentApp::drawScrollableTextBlock(
     uint16_t bg)
 {
     ui_.drawScrollingText(x, y, w, now, text, marquee, color, bg);
+}
+
+void CardAgentApp::syncSelectionScroll(
+    int selectionIndex,
+    int itemCount,
+    int visibleRows,
+    SmoothValue& scroll,
+    bool immediate)
+{
+    if (itemCount <= 0 || visibleRows <= 0) {
+        if (immediate) {
+            scroll.setImmediate(0.0f);
+        } else {
+            scroll.setTarget(0.0f);
+        }
+        return;
+    }
+
+    const int centerBias = visibleRows / 2;
+    const int targetStart = clampScrollStart(selectionIndex - centerBias, itemCount, visibleRows);
+    if (immediate) {
+        scroll.setImmediate(static_cast<float>(targetStart));
+    } else {
+        scroll.setTarget(static_cast<float>(targetStart));
+    }
+}
+
+int CardAgentApp::scrollWindowStart(int scrollIndex, int itemCount, int visibleRows) const
+{
+    return clampScrollStart(scrollIndex, itemCount, visibleRows);
+}
+
+void CardAgentApp::updateScrollOnlyPage(
+    const FrameInput& input,
+    int itemCount,
+    int visibleRows,
+    int& scrollIndex,
+    SmoothValue& scroll)
+{
+    const int maxStart = scrollWindowStart(itemCount - visibleRows, itemCount, visibleRows);
+    if (input.up && scrollIndex > 0) {
+        --scrollIndex;
+    }
+    if (input.down && scrollIndex < maxStart) {
+        ++scrollIndex;
+    }
+    scroll.setTarget(static_cast<float>(scrollWindowStart(scrollIndex, itemCount, visibleRows)));
+    scroll.update(0.22f);
 }
 
 void CardAgentApp::drawStatusBar()
@@ -1092,7 +1497,7 @@ void CardAgentApp::drawFilesPanel(int x, int y, int w, int h, uint32_t now)
     const int listTop    = y + 36;
     const int rowHeight  = 18;
     const int visibleMax = 5;
-    const int startIndex = static_cast<int>(fileScroll_.value());
+    const int startIndex = scrollWindowStart(static_cast<int>(fileScroll_.value()), static_cast<int>(fileEntries_.size()), visibleMax);
     const float cursorY  = listTop + (fileCursor_.value() - fileScroll_.value()) * rowHeight;
     ui_.drawSelectionGlow(x + 8, static_cast<int>(cursorY), w - 16, 16);
 
@@ -1110,7 +1515,9 @@ void CardAgentApp::drawFilesPanel(int x, int y, int w, int h, uint32_t now)
         canvas_.setTextColor(fileEntryDir_[index] ? TFT_CYAN : fg, bg);
         canvas_.setCursor(x + 10, rowY);
         const std::string prefix = fileEntryDir_[index] ? "[D] " : "[F] ";
-        canvas_.print(UiText::trimToCells(prefix + fileEntries_[index], 20).c_str());
+        const std::string fullText = prefix + fileEntries_[index];
+        const int offset = selected ? UiText::marqueeOffsetForText(fullText, 20, now) : 0;
+        canvas_.print(UiText::trimWithOffset(fullText, offset, 20).c_str());
     }
 
     canvas_.setTextColor(ui_.theme().muted, ui_.theme().surfaceAlt);
@@ -1196,8 +1603,8 @@ void CardAgentApp::drawTextViewer(uint32_t now)
 
     const int contentTop = ui_.metrics().statusBarHeight + 40;
     const int contentBottom = canvas_.height() - 14;
-    const int visibleRows = std::max(1, (contentBottom - contentTop) / 16);
-    const int startIndex = static_cast<int>(textViewerScroll_.value());
+    const int visibleRows = std::min(kTextViewerVisibleRows, std::max(1, (contentBottom - contentTop) / 16));
+    const int startIndex = scrollWindowStart(static_cast<int>(textViewerScroll_.value()), static_cast<int>(textViewerLines_.size()), visibleRows);
     int y = contentTop;
     for (int i = 0; i < visibleRows; ++i) {
         const int lineIndex = startIndex + i;
@@ -1205,7 +1612,8 @@ void CardAgentApp::drawTextViewer(uint32_t now)
             break;
         }
         canvas_.setCursor(8, y);
-        canvas_.setTextColor(TFT_WHITE, ui_.theme().surface);
+        const bool focused = lineIndex == textViewerScrollIndex_;
+        canvas_.setTextColor(focused ? TFT_CYAN : TFT_WHITE, ui_.theme().surface);
         canvas_.print(UiText::trimToCells(textViewerLines_[lineIndex], 27).c_str());
         y += 16;
     }
@@ -1222,12 +1630,19 @@ void CardAgentApp::drawSettingsMenu()
 {
     drawStatusBar();
     drawPageFrame("Settings");
-    for (int i = 0; i < 4; ++i) {
+    const int itemCount = static_cast<int>(sizeof(kMenuItems) / sizeof(kMenuItems[0]));
+    const int startIndex = scrollWindowStart(static_cast<int>(settingsMenuScroll_.value()), itemCount, kPageListVisibleRows);
+    for (int row = 0; row < kPageListVisibleRows; ++row) {
+        const int i = startIndex + row;
+        if (i >= itemCount) {
+            break;
+        }
         drawSelectableRow(
-            ui_.metrics().statusBarHeight + 34 + i * ui_.metrics().rowSpacing,
+            ui_.metrics().statusBarHeight + 34 + row * ui_.metrics().rowSpacing,
             kMenuItems[i],
             "open",
-            i == settingsMenuIndex_);
+            i == settingsMenuIndex_,
+            millis());
     }
 }
 
@@ -1235,108 +1650,210 @@ void CardAgentApp::drawBleSettings()
 {
     drawStatusBar();
     drawPageFrame("BLE pairing");
-    drawSelectableRow(ui_.metrics().statusBarHeight + 34, "BLE service", onOffLabel(settings_.bleEnabled), blePageIndex_ == 0);
-    drawSelectableRow(ui_.metrics().statusBarHeight + 52, "Advertising", onOffLabel(transport_.advertisingEnabled()), blePageIndex_ == 1);
-    drawSelectableRow(
-        ui_.metrics().statusBarHeight + 70,
-        "Link status",
-        transport_.bleConnected()
-            ? (transport_.sessionReady() ? "READY" : (transport_.bleAuthenticated() ? "AUTH" : "PAIRING"))
-            : "IDLE",
-        blePageIndex_ == 2);
-    drawSelectableRow(ui_.metrics().statusBarHeight + 88, "Back", "menu", blePageIndex_ == 3);
+    const NetworkAudioSessionInfo audioInfo = transport_.networkAudioInfo();
+    const std::string linkStatus = transport_.bleConnected()
+        ? (transport_.sessionReady() ? "READY" : (transport_.bleAuthenticated() ? "AUTH" : "PAIRING"))
+        : "IDLE";
+    const std::string passkeyStatus = transport_.pairingInProgress() && transport_.hasBlePasskey()
+        ? formatBlePasskey(transport_.blePasskey())
+        : (transport_.bleAuthenticated() ? "verified" : (transport_.pairingInProgress() ? "waiting" : "idle"));
+    const std::string pairingHint = transport_.pairingInProgress() && transport_.hasBlePasskey()
+        ? "Input code on host now"
+        : (transport_.bleAuthenticated() && !transport_.sessionReady()
+               ? "Auth OK, waiting session"
+               : (transport_.sessionReady() ? "Link ready for business" : "No active pairing"));
+    const std::string audioStatus = audioInfo.audioReady ? "READY" : (audioInfo.wifiReady ? "WAIT HOST" : "WAIT WIFI");
 
-    canvas_.setTextColor(TFT_WHITE, ui_.theme().surface);
-    canvas_.setCursor(8, ui_.metrics().statusBarHeight + 112);
-    canvas_.print("Session: ");
-    canvas_.print(transport_.sessionReady() ? "READY" : "WAIT");
+    struct Row {
+        std::string label;
+        std::string value;
+        bool selectable;
+    };
+    const Row rows[] = {
+        {"BLE service", onOffLabel(settings_.bleEnabled), true},
+        {"Advertising", onOffLabel(transport_.advertisingEnabled()), true},
+        {"Link status", linkStatus, true},
+        {"Back", "menu", true},
+        {"Session", transport_.sessionReady() ? "READY" : "WAIT", false},
+        {"Peer", transport_.peerId().empty() ? "none" : transport_.peerId(), false},
+        {"Passkey", passkeyStatus, false},
+        {"Hint", pairingHint, false},
+        {"Audio", audioStatus, false},
+    };
 
-    canvas_.setCursor(8, ui_.metrics().statusBarHeight + 128);
-    canvas_.print("Peer: ");
-    canvas_.print(UiText::trimToCells(transport_.peerId().empty() ? "none" : transport_.peerId(), 18).c_str());
-
-    canvas_.setCursor(8, ui_.metrics().statusBarHeight + 144);
-    canvas_.print("Passkey: ");
-    if (transport_.pairingInProgress() && transport_.hasBlePasskey()) {
-        canvas_.print(formatBlePasskey(transport_.blePasskey()).c_str());
-    } else if (transport_.bleAuthenticated()) {
-        canvas_.print("verified");
-    } else {
-        canvas_.print(transport_.pairingInProgress() ? "waiting" : "idle");
-    }
-
-    if (transport_.pairingInProgress() && transport_.hasBlePasskey()) {
-        canvas_.setTextColor(TFT_YELLOW, ui_.theme().surface);
-        canvas_.setCursor(8, ui_.metrics().statusBarHeight + 160);
-        canvas_.print("Input code on host now");
-    } else if (transport_.bleAuthenticated() && !transport_.sessionReady()) {
-        canvas_.setTextColor(TFT_YELLOW, ui_.theme().surface);
-        canvas_.setCursor(8, ui_.metrics().statusBarHeight + 160);
-        canvas_.print("Auth OK, waiting session");
-    } else if (transport_.sessionReady()) {
-        canvas_.setTextColor(TFT_GREENYELLOW, ui_.theme().surface);
-        canvas_.setCursor(8, ui_.metrics().statusBarHeight + 160);
-        canvas_.print("Link ready for business");
+    const int startIndex = scrollWindowStart(static_cast<int>(blePageScroll_.value()), 9, kPageListVisibleRows);
+    for (int row = 0; row < kPageListVisibleRows; ++row) {
+        const int index = startIndex + row;
+        if (index >= 9) {
+            break;
+        }
+        const int y = ui_.metrics().statusBarHeight + 34 + row * ui_.metrics().rowSpacing;
+        if (rows[index].selectable) {
+            drawSelectableRow(y, rows[index].label, rows[index].value, index == blePageIndex_, millis());
+        } else {
+            ui_.drawMetricLine(y, rows[index].label, rows[index].value, index == blePageIndex_, millis());
+        }
     }
 }
 
 void CardAgentApp::drawWifiSettings()
 {
     drawStatusBar();
-    drawPageFrame("Wi-Fi profile");
-    drawSelectableRow(ui_.metrics().statusBarHeight + 34, "Wi-Fi radio", onOffLabel(settings_.wifiEnabled), wifiPageIndex_ == 0);
-    drawSelectableRow(ui_.metrics().statusBarHeight + 52, "Rescan", std::to_string(wifiNetworks_.size()) + " AP", wifiPageIndex_ == 1);
-    drawSelectableRow(
-        ui_.metrics().statusBarHeight + 70,
-        "Preferred",
-        settings_.preferredSsid.empty() ? "unset" : UiText::trimToCells(settings_.preferredSsid, 12),
-        wifiPageIndex_ == 2);
+    drawPageFrame("Wi-Fi profile", "Menu返回  Enter操作");
+    const std::string wifiState = transport_.wifiConnected()
+        ? "Wi-Fi connected"
+        : (settings_.wifiEnabled && !settings_.preferredSsid.empty() ? "Waiting Wi-Fi connect" : "Scan then choose an AP");
+    const std::string popupState = wifiNetworkPopupVisible_
+        ? "Popup open: choose AP"
+        : (wifiNetworks_.empty() ? "No scan result cached" : "Preferred opens scan list");
 
-    int startIndex = 0;
-    if (wifiPageIndex_ > 5) {
-        startIndex = wifiPageIndex_ - 5;
+    struct Row {
+        std::string label;
+        std::string value;
+        bool selectable;
+    };
+    const Row rows[] = {
+        {"Wi-Fi radio", onOffLabel(settings_.wifiEnabled), true},
+        {"Rescan", std::to_string(wifiNetworks_.size()) + " AP", true},
+        {"Preferred", settings_.preferredSsid.empty() ? "unset" : settings_.preferredSsid, true},
+        {"Password", wifiPasswordDraft_.empty() ? "unset" : std::string(wifiPasswordDraft_.size(), '*'), true},
+        {"Clear profile", "reset", true},
+        {"State", wifiState, false},
+        {"AP", settings_.preferredSsid.empty() ? "none" : settings_.preferredSsid, false},
+        {"Hint", popupState, false},
+    };
+
+    const int startIndex = scrollWindowStart(static_cast<int>(wifiPageScroll_.value()), 8, kPageListVisibleRows);
+    for (int row = 0; row < kPageListVisibleRows; ++row) {
+        const int index = startIndex + row;
+        if (index >= 8) {
+            break;
+        }
+        const int y = ui_.metrics().statusBarHeight + 34 + row * ui_.metrics().rowSpacing;
+        if (rows[index].selectable) {
+            drawSelectableRow(y, rows[index].label, rows[index].value, index == wifiPageIndex_, millis());
+        } else {
+            ui_.drawMetricLine(y, rows[index].label, rows[index].value, index == wifiPageIndex_, millis());
+        }
     }
 
-    int y = ui_.metrics().statusBarHeight + 90;
-    const int listBottom = canvas_.height() - 14;
-    for (int i = startIndex; i < static_cast<int>(wifiNetworks_.size()) && y <= listBottom; ++i) {
-        std::string label = wifiNetworks_[i].ssid.empty() ? "<hidden>" : wifiNetworks_[i].ssid;
-        std::string value =
-            std::to_string(wifiNetworks_[i].rssi) + "dB " + wifiAuthLabel(wifiNetworks_[i].authMode);
-        drawSelectableRow(y, label, value, wifiPageIndex_ == i + 3);
+    if (wifiNetworkPopupVisible_) {
+        drawWifiNetworkPopup();
+    }
+}
+
+void CardAgentApp::drawWifiNetworkPopup()
+{
+    if (wifiNetworks_.empty()) {
+        return;
+    }
+
+    const int boxX = 14;
+    const int boxY = ui_.metrics().statusBarHeight + 22;
+    const int boxW = canvas_.width() - 28;
+    const int boxH = 136;
+    const int rowTop = boxY + 22;
+    const int visibleRows = 5;
+    const int startIndex = clampScrollStart(
+        wifiNetworkPopupIndex_ - visibleRows / 2,
+        static_cast<int>(wifiNetworks_.size()),
+        visibleRows);
+
+    canvas_.fillRoundRect(boxX + 2, boxY + 2, boxW, boxH, 8, 0x0000);
+    canvas_.fillRoundRect(boxX, boxY, boxW, boxH, 8, ui_.theme().surfaceSoft);
+    canvas_.drawRoundRect(boxX, boxY, boxW, boxH, 8, ui_.theme().accent);
+    canvas_.fillRoundRect(boxX + 1, boxY + 1, boxW - 2, 18, 7, ui_.theme().accent);
+    canvas_.setTextColor(TFT_BLACK, ui_.theme().accent);
+    canvas_.setCursor(boxX + 8, boxY + 3);
+    canvas_.print("Wi-Fi Scan Result");
+
+    int y = rowTop;
+    for (int row = 0; row < visibleRows; ++row) {
+        const int index = startIndex + row;
+        if (index >= static_cast<int>(wifiNetworks_.size())) {
+            break;
+        }
+
+        const bool selected = index == wifiNetworkPopupIndex_;
+        const uint16_t bg = selected ? ui_.theme().accentSoft : ui_.theme().surface;
+        const uint16_t fg = selected ? TFT_WHITE : TFT_CYAN;
+        const std::string label = wifiNetworks_[index].ssid.empty() ? "<hidden>" : wifiNetworks_[index].ssid;
+        const std::string value =
+            std::to_string(wifiNetworks_[index].rssi) + "dB " + wifiAuthLabel(wifiNetworks_[index].authMode);
+
+        canvas_.fillRoundRect(boxX + 8, y - 2, boxW - 16, 17, 4, bg);
+        canvas_.setTextColor(fg, bg);
+        canvas_.setCursor(boxX + 12, y);
+        canvas_.print(UiText::trimToCells(label, 14).c_str());
+        canvas_.setTextColor(selected ? TFT_WHITE : ui_.theme().muted, bg);
+        canvas_.setCursor(boxX + 108, y);
+        canvas_.print(UiText::trimToCells(value, 11).c_str());
         y += ui_.metrics().rowSpacing;
     }
+
+    canvas_.setTextColor(TFT_WHITE, ui_.theme().surfaceSoft);
+    canvas_.setCursor(boxX + 8, boxY + boxH - 15);
+    canvas_.print("Enter连接  Menu取消");
 }
 
 void CardAgentApp::drawDisplaySettings()
 {
     drawStatusBar();
     drawPageFrame("Display options");
-    drawSelectableRow(ui_.metrics().statusBarHeight + 34, "Brightness", std::to_string(settings_.brightness), displayPageIndex_ == 0);
-    drawSelectableRow(ui_.metrics().statusBarHeight + 52, "Boot animation", onOffLabel(settings_.bootAnimation), displayPageIndex_ == 1);
-    drawSelectableRow(ui_.metrics().statusBarHeight + 70, "Save now", "write", displayPageIndex_ == 2);
-    drawSelectableRow(ui_.metrics().statusBarHeight + 88, "Restore defaults", "reset", displayPageIndex_ == 3);
-    drawSelectableRow(ui_.metrics().statusBarHeight + 106, "Back", "menu", displayPageIndex_ == 4);
+    const struct {
+        const char* label;
+        std::string value;
+    } rows[] = {
+        {"Brightness", std::to_string(settings_.brightness)},
+        {"Boot animation", onOffLabel(settings_.bootAnimation)},
+        {"Save now", "write"},
+        {"Restore defaults", "reset"},
+        {"Back", "menu"},
+    };
+    const int startIndex = scrollWindowStart(static_cast<int>(displayPageScroll_.value()), 5, kPageListVisibleRows);
+    for (int row = 0; row < kPageListVisibleRows; ++row) {
+        const int index = startIndex + row;
+        if (index >= 5) {
+            break;
+        }
+        drawSelectableRow(
+            ui_.metrics().statusBarHeight + 34 + row * ui_.metrics().rowSpacing,
+            rows[index].label,
+            rows[index].value,
+            index == displayPageIndex_,
+            millis());
+    }
 }
 
 void CardAgentApp::drawAboutScreen()
 {
     drawStatusBar();
     drawPageFrame("About CardAgent");
-    ui_.drawMetricLine(ui_.metrics().statusBarHeight + 34, "Device", "M5Cardputer");
-    ui_.drawMetricLine(ui_.metrics().statusBarHeight + 50, "Heap", std::to_string(ESP.getFreeHeap()));
-    ui_.drawMetricLine(
-        ui_.metrics().statusBarHeight + 66,
-        "TX/RX",
-        std::to_string(transport_.txCount()) + "/" +
-            std::to_string(transport_.serialRxCount() + transport_.bleRxCount()));
-    ui_.drawMetricLine(ui_.metrics().statusBarHeight + 82, "BLE RX", std::to_string(transport_.bleRxCount()));
-    ui_.drawMetricLine(ui_.metrics().statusBarHeight + 98, "SER RX", std::to_string(transport_.serialRxCount()));
-    ui_.drawMetricLine(ui_.metrics().statusBarHeight + 114, "SD", sdMounted_ ? "mounted" : "offline");
-    ui_.drawMetricLine(
-        ui_.metrics().statusBarHeight + 130,
-        "SSID",
-        settings_.preferredSsid.empty() ? "none" : settings_.preferredSsid);
+    const struct {
+        const char* label;
+        std::string value;
+    } rows[] = {
+        {"Device", "M5Cardputer"},
+        {"Heap", std::to_string(ESP.getFreeHeap())},
+        {"TX/RX", std::to_string(transport_.txCount()) + "/" + std::to_string(transport_.serialRxCount() + transport_.bleRxCount())},
+        {"BLE RX", std::to_string(transport_.bleRxCount())},
+        {"SER RX", std::to_string(transport_.serialRxCount())},
+        {"SD", sdMounted_ ? "mounted" : "offline"},
+        {"SSID", settings_.preferredSsid.empty() ? "none" : settings_.preferredSsid},
+    };
+    const int startIndex = scrollWindowStart(static_cast<int>(aboutScroll_.value()), 7, kAboutVisibleRows);
+    for (int row = 0; row < kAboutVisibleRows; ++row) {
+        const int index = startIndex + row;
+        if (index >= 7) {
+            break;
+        }
+        ui_.drawMetricLine(
+            ui_.metrics().statusBarHeight + 34 + row * ui_.metrics().rowSpacing,
+            rows[index].label,
+            rows[index].value,
+            index == aboutScrollIndex_,
+            millis());
+    }
 }
 
 void CardAgentApp::renderCurrentScreen(uint32_t now)

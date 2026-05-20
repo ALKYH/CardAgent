@@ -89,6 +89,72 @@ std::string trimWithOffset(const std::string& text, int startCell, int maxCells)
     return result;
 }
 
+int marqueeOffsetForText(const std::string& text, int viewCells, uint32_t nowMs, uint32_t seedMs)
+{
+    if (viewCells <= 0) {
+        return 0;
+    }
+
+    const int extra = UiText::displayCells(text) - viewCells;
+    if (extra <= 0) {
+        return 0;
+    }
+
+    const uint32_t elapsed = nowMs - seedMs;
+    const uint32_t holdMs = 700;
+    const uint32_t stepMs = 160;
+    if (elapsed < holdMs) {
+        return 0;
+    }
+
+    const uint32_t phase = (elapsed - holdMs) / stepMs;
+    const int cycle = extra + 4;
+    const int step = static_cast<int>(phase % cycle);
+    return step > extra ? extra : step;
+}
+
+std::vector<std::string> wrapToCells(const std::string& text, int maxCells)
+{
+    std::vector<std::string> lines;
+    if (maxCells <= 0) {
+        return lines;
+    }
+
+    if (text.empty()) {
+        lines.push_back("");
+        return lines;
+    }
+
+    std::string current;
+    int currentCells = 0;
+    for (size_t i = 0; i < text.size();) {
+        const uint8_t lead = static_cast<uint8_t>(text[i]);
+        const size_t len = utf8CharLength(lead);
+        const int charCells = lead < 0x80 ? 1 : 2;
+
+        if (lead == '\n') {
+            lines.push_back(current);
+            current.clear();
+            currentCells = 0;
+            ++i;
+            continue;
+        }
+
+        if (currentCells > 0 && currentCells + charCells > maxCells) {
+            lines.push_back(current);
+            current.clear();
+            currentCells = 0;
+        }
+
+        current.append(text.substr(i, len));
+        currentCells += charCells;
+        i += len;
+    }
+
+    lines.push_back(current);
+    return lines;
+}
+
 void popBack(std::string& text)
 {
     if (text.empty()) {
@@ -113,26 +179,7 @@ void MarqueeText::reset(const std::string& text, int viewCells)
 
 int MarqueeText::offsetFor(uint32_t nowMs) const
 {
-    if (viewCells_ <= 0) {
-        return 0;
-    }
-
-    const int extra = UiText::displayCells(text_) - viewCells_;
-    if (extra <= 0) {
-        return 0;
-    }
-
-    const uint32_t elapsed = nowMs - seed_;
-    const uint32_t holdMs = 700;
-    const uint32_t stepMs = 160;
-    if (elapsed < holdMs) {
-        return 0;
-    }
-
-    const uint32_t phase = (elapsed - holdMs) / stepMs;
-    const int cycle = extra + 4;
-    const int step = static_cast<int>(phase % cycle);
-    return step > extra ? extra : step;
+    return UiText::marqueeOffsetForText(text_, viewCells_, nowMs, seed_);
 }
 
 uint16_t CardAgentUi::lerp565(uint16_t a, uint16_t b, float t)
@@ -217,14 +264,24 @@ void CardAgentUi::drawPageFrame(const std::string& title, const std::string& foo
     canvas_.setCursor(4, metrics_.statusBarHeight + 2);
     canvas_.print(UiText::trimToCells(title, 24).c_str());
 
-    (void)footerText;
+    canvas_.fillRect(
+        0,
+        canvas_.height() - metrics_.footerHeight,
+        canvas_.width(),
+        metrics_.footerHeight,
+        theme_.footer);
+    canvas_.setTextColor(TFT_WHITE, theme_.footer);
+    canvas_.setCursor(4, canvas_.height() - metrics_.footerHeight + 1);
+    canvas_.print(UiText::trimToCells(footerText, 28).c_str());
 }
 
-void CardAgentUi::drawListRow(int y, const std::string& label, const std::string& value, bool selected)
+void CardAgentUi::drawListRow(int y, const std::string& label, const std::string& value, bool selected, uint32_t now)
 {
     const uint16_t rowBg = selected ? theme_.accent : theme_.surface;
     const uint16_t fg = selected ? TFT_BLACK : TFT_WHITE;
     const uint16_t secondary = selected ? 0x2104 : theme_.muted;
+    const int labelCells = 15;
+    const int valueCells = 11;
     canvas_.fillRoundRect(
         metrics_.pageInset,
         y - 2,
@@ -243,20 +300,39 @@ void CardAgentUi::drawListRow(int y, const std::string& label, const std::string
     }
     canvas_.setTextColor(fg, rowBg);
     canvas_.setCursor(8, y);
-    canvas_.print(UiText::trimToCells(label, 17).c_str());
+    const int labelOffset = selected ? UiText::marqueeOffsetForText(label, labelCells, now) : 0;
+    canvas_.print(UiText::trimWithOffset(label, labelOffset, labelCells).c_str());
     canvas_.setTextColor(selected ? fg : secondary, rowBg);
     canvas_.setCursor(136, y);
-    canvas_.print(UiText::trimToCells(value, 12).c_str());
+    const int valueOffset = selected ? UiText::marqueeOffsetForText(value, valueCells, now, 240) : 0;
+    canvas_.print(UiText::trimWithOffset(value, valueOffset, valueCells).c_str());
 }
 
-void CardAgentUi::drawMetricLine(int y, const std::string& label, const std::string& value)
+void CardAgentUi::drawMetricLine(
+    int y,
+    const std::string& label,
+    const std::string& value,
+    bool focused,
+    uint32_t now)
 {
-    canvas_.setTextColor(TFT_WHITE, theme_.surface);
+    const uint16_t rowBg = focused ? theme_.surfaceAlt : theme_.surface;
+    const uint16_t rowBorder = focused ? theme_.accent : theme_.border;
+    const uint16_t labelColor = focused ? TFT_CYAN : TFT_WHITE;
+    const uint16_t valueColor = focused ? TFT_WHITE : theme_.muted;
+    const int labelCells = 8;
+    const int valueCells = 17;
+
+    canvas_.fillRoundRect(metrics_.pageInset, y - 2, canvas_.width() - metrics_.pageInset * 2, metrics_.rowHeight, 4, rowBg);
+    canvas_.drawRoundRect(metrics_.pageInset, y - 2, canvas_.width() - metrics_.pageInset * 2, metrics_.rowHeight, 4, rowBorder);
+
+    canvas_.setTextColor(labelColor, rowBg);
     canvas_.setCursor(8, y);
-    canvas_.print(UiText::trimToCells(label, 10).c_str());
-    canvas_.setTextColor(theme_.muted, theme_.surface);
+    const int labelOffset = focused ? UiText::marqueeOffsetForText(label, labelCells, now) : 0;
+    canvas_.print(UiText::trimWithOffset(label, labelOffset, labelCells).c_str());
+    canvas_.setTextColor(valueColor, rowBg);
     canvas_.setCursor(72, y);
-    canvas_.print(UiText::trimToCells(value, 18).c_str());
+    const int valueOffset = focused ? UiText::marqueeOffsetForText(value, valueCells, now, 240) : 0;
+    canvas_.print(UiText::trimWithOffset(value, valueOffset, valueCells).c_str());
 }
 
 void CardAgentUi::drawOverlayNotice(const std::string& text)

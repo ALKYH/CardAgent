@@ -2,10 +2,10 @@
 
 #include <BLECharacteristic.h>
 #include <BLEServer.h>
+#include <WiFi.h>
 
 #include <cstdint>
 #include <deque>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -23,6 +23,14 @@ struct StreamAudioMetadata {
     std::string mimeType;
     uint32_t sampleRate = 8000;
     uint8_t channels = 1;
+};
+
+struct NetworkAudioSessionInfo {
+    bool wifiReady = false;
+    bool audioReady = false;
+    std::string ssid;
+    std::string host;
+    uint16_t port = 0;
 };
 
 class TransportManager {
@@ -47,6 +55,11 @@ public:
 
     void setBleEnabled(bool enabled);
     void setAdvertising(bool enabled);
+    bool configureWifi(const std::string& ssid, const std::string& password);
+    bool ensureWifiConnected();
+    void clearWifiConfiguration();
+    void setWifiAutoConnectEnabled(bool enabled);
+    bool wifiAutoConnectEnabled() const;
 
     bool bleEnabled() const;
     bool bleConnected() const;
@@ -70,6 +83,13 @@ public:
     bool audioRxActive() const;
     bool audioSendInProgress() const;
     bool canAcceptAudioStreamChunk() const;
+    bool wifiConfigured() const;
+    bool wifiConnected() const;
+    const std::string& wifiSsid() const;
+    bool networkAudioReady() const;
+    const std::string& networkAudioHost() const;
+    uint16_t networkAudioPort() const;
+    NetworkAudioSessionInfo networkAudioInfo() const;
     static TransportManager* instance();
 
 private:
@@ -77,72 +97,41 @@ private:
     static constexpr const char* kRxUuid      = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
     static constexpr const char* kTxUuid      = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E";
     static constexpr const char* kProtocolPrefix = "CA1";
-    static constexpr uint8_t kStreamPacketMagic0 = 0xCA;
-    static constexpr uint8_t kStreamPacketMagic1 = 0xB1;
-    static constexpr uint8_t kStreamPacketVersion = 1;
-    static constexpr uint8_t kStreamPacketTypeAudioData = 1;
-    static constexpr size_t kStreamPacketHeaderSize = 8;
     static constexpr size_t kBleChunkSize     = 200;
-    static constexpr size_t kAudioChunkBytes  = 96;
     static constexpr uint32_t kAckTimeoutMs   = 1200;
     static constexpr uint8_t kMaxSendAttempts = 4;
-    static constexpr uint8_t kMaxAudioBurstFrames = 3;
-    static constexpr size_t kMaxQueuedAudioBinaryFrames = 12;
+    static constexpr size_t kNetworkFrameHeaderSize = 20;
 
     struct OutboundFrame {
         std::string frameId;
         std::string line;
-        std::vector<uint8_t> binaryPayload;
         bool requiresAck = true;
-        bool isBinary = false;
-        bool isAudioChunk = false;
         uint8_t attempts = 0;
         uint32_t lastSentMs = 0;
     };
 
-    struct PendingIncomingAudio {
-        std::string streamId;
-        std::string filename;
-        std::string mimeType;
-        std::vector<uint8_t> data;
-        uint32_t nextSequence = 0;
-        size_t expectedSize = 0;
-        bool streamMode = false;
+    enum class NetworkAudioFrameType : uint8_t {
+        Begin = 1,
+        Chunk = 2,
+        End = 3,
     };
 
-    enum class OutboundAudioStage : uint8_t {
-        Idle,
-        Begin,
-        Chunks,
-        Finalizing,
-    };
-
-    struct PendingOutboundAudio {
-        std::string streamId;
-        std::string filename;
-        std::string mimeType;
-        const uint8_t* data = nullptr;
-        size_t size = 0;
-        size_t offset = 0;
+    struct PendingOutgoingNetworkAudio {
+        StreamAudioMetadata metadata;
+        bool active = false;
         uint32_t sequence = 0;
-        bool streamMode = true;
-        OutboundAudioStage stage = OutboundAudioStage::Idle;
-
-        bool active() const
-        {
-            return stage != OutboundAudioStage::Idle;
-        }
+        size_t totalBytes = 0;
+        WiFiClient client;
 
         void clear()
         {
-            streamId.clear();
-            filename.clear();
-            mimeType.clear();
-            data = nullptr;
-            size = 0;
-            offset = 0;
+            metadata = StreamAudioMetadata{};
+            active = false;
             sequence = 0;
-            stage = OutboundAudioStage::Idle;
+            totalBytes = 0;
+            if (client.connected()) {
+                client.stop();
+            }
         }
     };
 
@@ -165,8 +154,6 @@ private:
     std::deque<ReceivedAudioMessage> audioInbox_;
     std::deque<OutboundFrame> controlQueue_;
     std::deque<OutboundFrame> outboundQueue_;
-    std::map<std::string, PendingIncomingAudio> pendingIncomingAudio_;
-    PendingOutboundAudio pendingOutboundAudio_;
     std::string bleRxBuffer_;
     std::string serialBuffer_;
     uint32_t frameCounter_            = 0;
@@ -182,10 +169,20 @@ private:
     uint32_t lastAudioRxMs_           = 0;
     std::string peerId_;
     std::string localPeerId_;
-    StreamAudioMetadata outboundStreamAudio_;
-    bool outboundStreamActive_        = false;
-    uint32_t outboundStreamSequence_  = 0;
-    size_t outboundStreamBytes_       = 0;
+    std::string wifiSsid_;
+    std::string wifiPassword_;
+    bool wifiConfigured_              = false;
+    bool wifiAutoConnectEnabled_      = true;
+    bool wifiWasConnected_            = false;
+    uint32_t lastWifiConnectAttemptMs_ = 0;
+    uint16_t localAudioServerPort_    = 0;
+    std::string remoteAudioServerHost_;
+    uint16_t remoteAudioServerPort_   = 0;
+    bool audioServerReady_            = false;
+    PendingOutgoingNetworkAudio pendingNetworkAudio_;
+    WiFiServer audioServer_{0};
+    WiFiClient inboundAudioClient_;
+    std::vector<uint8_t> inboundAudioBuffer_;
 
     static TransportManager* instance_;
 
@@ -193,27 +190,27 @@ private:
     void enqueueAudio(ReceivedAudioMessage&& message);
     void parseIncomingPayload(const std::string& payload, bool fromBle);
     void handleProtocolLine(const std::string& line, bool fromBle);
-    void handleBinaryAudioPacket(const uint8_t* payload, size_t size);
     void sendBleChunked(const std::string& text, bool reliable);
-    void sendBleBytes(const uint8_t* data, size_t size, bool reliable);
-    void queueBinaryFrame(
-        const uint8_t* data,
-        size_t size,
-        bool requiresAck = false,
-        bool priority = false,
-        bool isAudioChunk = false);
     void queueControlFrame(const std::string& line, bool priority = true);
     void queueFrame(
         const std::string& line,
         bool requiresAck = true,
-        bool priority = false,
-        bool isAudioChunk = false);
+        bool priority = false);
     void queueHello(bool priority = false);
     void queueAck(const std::string& ackedFrameId);
+    void queueNetworkReadyAnnouncement();
     void serviceOutboundQueue();
     void markInflightDelivered(const std::string& frameId);
     bool sendFrameNow(OutboundFrame& frame);
-    void queueNextOutboundAudioFrame();
+    void serviceNetworkAudio();
+    bool openNetworkAudioClient();
+    bool writeNetworkAudioFrame(NetworkAudioFrameType type, const uint8_t* payload, size_t size);
+    void acceptInboundAudioClient();
+    void processInboundAudioBytes();
+    void handleInboundAudioFrame(NetworkAudioFrameType type, const uint8_t* payload, size_t size);
+    void closeInboundAudioClient();
+    void startAudioServer();
+    void stopAudioServer();
     void startAdvertising();
     void stopAdvertising();
     void onBleConnected();
@@ -238,11 +235,7 @@ private:
     void handleAck(const std::vector<std::string>& parts);
     void handleTextRequest(const std::vector<std::string>& parts);
     void handleTextResponse(const std::vector<std::string>& parts);
-    void handleAudioBegin(const std::vector<std::string>& parts);
-    void handleAudioChunk(const std::vector<std::string>& parts);
-    void handleAudioEnd(const std::vector<std::string>& parts);
-    void handleAudioStreamBegin(const std::vector<std::string>& parts);
-    void handleAudioStreamEnd(const std::vector<std::string>& parts);
+    void handleNetAudioReady(const std::vector<std::string>& parts);
     void queueTextRequest(const std::string& text);
     void queueTextResponse(const std::string& requestId, const std::string& text);
 

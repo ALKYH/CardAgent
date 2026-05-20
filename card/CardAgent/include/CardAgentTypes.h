@@ -29,6 +29,7 @@ struct AppSettings {
     bool bleEnabled         = true;
     bool wifiEnabled        = false;
     std::string preferredSsid;
+    std::string wifiPassword;
 };
 
 struct ChatMessage {

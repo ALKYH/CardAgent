@@ -1,7 +1,5 @@
 [console_scripts]
 cardagent = runtime.host.app.cli:main
-cardagent-ble-asr-bridge = runtime.host.bridge.ble_asr_bridge:main
-cardagent-ble-asr-sim = runtime.host.bridge.ble_speech:main
 cardagent-ble-echo = runtime.host.bridge.ble_echo:main
 cardagent-ble-handshake-test = runtime.host.bridge.ble_handshake_test:main
 cardagent-ble-voice-bridge = runtime.host.bridge.ble_voice_bridge:main

@@ -6,21 +6,37 @@
 #include <BLEDevice.h>
 #include <BLESecurity.h>
 #include <BLEUtils.h>
+#include <IPAddress.h>
+#include <esp_bt.h>
 #include <base64.h>
 #include <libb64/cdecode.h>
 
 #include <algorithm>
+#include <cstring>
 
 namespace {
 
 constexpr uint32_t kStaticPasskey = 123456;
 constexpr uint32_t kAdvertiseRestartDelayMs = 900;
 constexpr uint32_t kPostAuthHelloDelayMs = 180;
+constexpr uint32_t kWifiReconnectIntervalMs = 5000;
+constexpr uint16_t kDefaultAudioPort = 24680;
+constexpr const char* kNetworkAudioReadyType = "NET_AUDIO_READY";
 
 template <typename T>
 std::string toStringValue(T value)
 {
     return std::to_string(value);
+}
+
+bool parsePortValue(const std::string& value, uint16_t& port)
+{
+    const unsigned long raw = strtoul(value.c_str(), nullptr, 10);
+    if (raw == 0 || raw > 65535UL) {
+        return false;
+    }
+    port = static_cast<uint16_t>(raw);
+    return true;
 }
 
 }  // namespace
@@ -116,6 +132,17 @@ void TransportManager::begin(const char* deviceName, bool bleEnabled)
     lastAdvertiseAttemptMs_ = 0;
     localPeerId_ = std::string(deviceName) + "-card";
 
+#if defined(CONFIG_BT_ENABLED)
+    static bool classicBtMemoryReleased = false;
+    if (!classicBtMemoryReleased) {
+        const esp_err_t releaseResult = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
+        if (releaseResult != ESP_OK && releaseResult != ESP_ERR_INVALID_STATE) {
+            Serial.printf("[BLE] release classic BT memory failed: 0x%04X\n", static_cast<unsigned>(releaseResult));
+        }
+        classicBtMemoryReleased = true;
+    }
+#endif
+
     BLEDevice::init(deviceName);
     BLEDevice::setMTU(247);
     BLEDevice::setPower(ESP_PWR_LVL_P9, ESP_BLE_PWR_TYPE_DEFAULT);
@@ -124,8 +151,6 @@ void TransportManager::begin(const char* deviceName, bool bleEnabled)
 
     auto* security = new BLESecurity();
     security->setStaticPIN(kStaticPasskey);
-    // setStaticPIN() rewrites auth mode/capability internally, so restore the
-    // exact pairing requirements we want afterwards.
     security->setAuthenticationMode(ESP_LE_AUTH_REQ_SC_MITM_BOND);
     security->setCapability(ESP_IO_CAP_OUT);
     security->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
@@ -170,25 +195,15 @@ void TransportManager::enqueueLine(const std::string& text)
 void TransportManager::enqueueAudio(ReceivedAudioMessage&& message)
 {
     if (!message.data.empty()) {
+        if (audioInbox_.size() >= 1) {
+            audioInbox_.pop_front();
+        }
         audioInbox_.push_back(std::move(message));
     }
 }
 
 void TransportManager::parseIncomingPayload(const std::string& payload, bool fromBle)
 {
-    if (fromBle && !payload.empty()) {
-        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(payload.data());
-        const size_t size = payload.size();
-        if (size >= kStreamPacketHeaderSize &&
-            static_cast<uint8_t>(bytes[0]) == kStreamPacketMagic0 &&
-            static_cast<uint8_t>(bytes[1]) == kStreamPacketMagic1) {
-            ++bleRxCount_;
-            lastBleRxMs_ = millis();
-            handleBinaryAudioPacket(bytes, size);
-            return;
-        }
-    }
-
     std::string* currentBuffer = fromBle ? &bleRxBuffer_ : &serialBuffer_;
     for (char c : payload) {
         if (c == '\r') {
@@ -240,16 +255,8 @@ void TransportManager::handleProtocolLine(const std::string& line, bool fromBle)
         handleTextRequest(parts);
     } else if (type == "TEXT_RESP") {
         handleTextResponse(parts);
-    } else if (type == "AUDIO_BEGIN") {
-        handleAudioBegin(parts);
-    } else if (type == "AUDIO_CHUNK") {
-        handleAudioChunk(parts);
-    } else if (type == "AUDIO_END") {
-        handleAudioEnd(parts);
-    } else if (type == "AUDIO_STREAM_BEGIN") {
-        handleAudioStreamBegin(parts);
-    } else if (type == "AUDIO_STREAM_END") {
-        handleAudioStreamEnd(parts);
+    } else if (type == kNetworkAudioReadyType) {
+        handleNetAudioReady(parts);
     }
 }
 
@@ -263,65 +270,6 @@ void TransportManager::sendBleChunked(const std::string& text, bool reliable)
     while (offset < text.size()) {
         const size_t chunk = std::min(kBleChunkSize, text.size() - offset);
         bleTx_->setValue(reinterpret_cast<uint8_t*>(const_cast<char*>(text.data() + offset)), chunk);
-        // The transport already has frame-level ACK/retry, so use notifications
-        // for all payloads to stay compatible with hosts that only enable NOTIFY.
-        bleTx_->notify();
-        offset += chunk;
-        delay(reliable ? 4 : 2);
-    }
-}
-
-void TransportManager::handleBinaryAudioPacket(const uint8_t* packet, size_t size)
-{
-    if (packet == nullptr || size < kStreamPacketHeaderSize) {
-        return;
-    }
-    if (packet[0] != kStreamPacketMagic0 || packet[1] != kStreamPacketMagic1) {
-        return;
-    }
-    if (packet[2] != kStreamPacketVersion || packet[3] != kStreamPacketTypeAudioData) {
-        return;
-    }
-
-    const uint32_t sequence = (static_cast<uint32_t>(packet[4]) << 8) | static_cast<uint32_t>(packet[5]);
-    const size_t payloadSize = (static_cast<size_t>(packet[6]) << 8) | static_cast<size_t>(packet[7]);
-    if (size < kStreamPacketHeaderSize + payloadSize) {
-        return;
-    }
-
-    for (auto& entry : pendingIncomingAudio_) {
-        PendingIncomingAudio& pending = entry.second;
-        if (!pending.streamMode) {
-            continue;
-        }
-        if (sequence < pending.nextSequence) {
-            return;
-        }
-        if (sequence > pending.nextSequence) {
-            const size_t gap = static_cast<size_t>(sequence - pending.nextSequence);
-            pending.data.insert(pending.data.end(), gap * payloadSize, 0xFF);
-            pending.nextSequence = sequence;
-        }
-        pending.data.insert(
-            pending.data.end(),
-            packet + kStreamPacketHeaderSize,
-            packet + kStreamPacketHeaderSize + payloadSize);
-        ++pending.nextSequence;
-        lastAudioRxMs_ = millis();
-        return;
-    }
-}
-
-void TransportManager::sendBleBytes(const uint8_t* data, size_t size, bool reliable)
-{
-    if (!bleConnected_ || bleTx_ == nullptr || data == nullptr || size == 0 || !bleEnabled_) {
-        return;
-    }
-
-    size_t offset = 0;
-    while (offset < size) {
-        const size_t chunk = std::min(kBleChunkSize, size - offset);
-        bleTx_->setValue(const_cast<uint8_t*>(data + offset), chunk);
         bleTx_->notify();
         offset += chunk;
         delay(reliable ? 4 : 2);
@@ -330,11 +278,7 @@ void TransportManager::sendBleBytes(const uint8_t* data, size_t size, bool relia
 
 bool TransportManager::sendFrameNow(OutboundFrame& frame)
 {
-    if (frame.isBinary) {
-        sendBleBytes(frame.binaryPayload.data(), frame.binaryPayload.size(), frame.requiresAck);
-    } else {
-        sendBleChunked(frame.line + "\n", frame.requiresAck);
-    }
+    sendBleChunked(frame.line + "\n", frame.requiresAck);
     frame.lastSentMs = millis();
     frame.attempts = static_cast<uint8_t>(frame.attempts + 1);
     lastTxMs_ = frame.lastSentMs;
@@ -342,48 +286,12 @@ bool TransportManager::sendFrameNow(OutboundFrame& frame)
     return true;
 }
 
-void TransportManager::queueFrame(const std::string& line, bool requiresAck, bool priority, bool isAudioChunk)
+void TransportManager::queueFrame(const std::string& line, bool requiresAck, bool priority)
 {
     OutboundFrame frame;
     frame.frameId = splitFrame(line)[1];
     frame.line = line;
     frame.requiresAck = requiresAck;
-    frame.isAudioChunk = isAudioChunk;
-    if (priority) {
-        outboundQueue_.push_front(std::move(frame));
-    } else {
-        outboundQueue_.push_back(std::move(frame));
-    }
-}
-
-void TransportManager::queueBinaryFrame(
-    const uint8_t* data,
-    size_t size,
-    bool requiresAck,
-    bool priority,
-    bool isAudioChunk)
-{
-    if (data == nullptr || size == 0) {
-        return;
-    }
-    if (isAudioChunk) {
-        size_t queuedAudioFrames = 0;
-        for (const auto& frame : outboundQueue_) {
-            if (frame.isBinary && frame.isAudioChunk) {
-                ++queuedAudioFrames;
-            }
-        }
-        if (queuedAudioFrames >= kMaxQueuedAudioBinaryFrames) {
-            return;
-        }
-    }
-
-    OutboundFrame frame;
-    frame.frameId = "bin-" + nextRequestId();
-    frame.binaryPayload.assign(data, data + size);
-    frame.requiresAck = requiresAck;
-    frame.isBinary = true;
-    frame.isAudioChunk = isAudioChunk;
     if (priority) {
         outboundQueue_.push_front(std::move(frame));
     } else {
@@ -407,7 +315,7 @@ void TransportManager::queueControlFrame(const std::string& line, bool priority)
 void TransportManager::queueHello(bool priority)
 {
     helloQueued_ = true;
-    const std::string line = buildFrame("HELLO", {localPeerId_, "1", toStringValue(kStaticPasskey)});
+    const std::string line = buildFrame("HELLO", {localPeerId_, "2", toStringValue(kStaticPasskey)});
     queueFrame(line, true, priority);
 }
 
@@ -417,68 +325,27 @@ void TransportManager::queueAck(const std::string& ackedFrameId)
     queueControlFrame(line, true);
 }
 
-void TransportManager::queueNextOutboundAudioFrame()
+void TransportManager::queueNetworkReadyAnnouncement()
 {
-    if (!pendingOutboundAudio_.active()) {
+    if (!sessionReady_ || !audioServerReady_ || WiFi.status() != WL_CONNECTED) {
         return;
     }
 
-    if (pendingOutboundAudio_.stage == OutboundAudioStage::Begin) {
-        queueFrame(
-            buildFrame(
-                "AUDIO_BEGIN",
-                {
-                    pendingOutboundAudio_.streamId,
-                    pendingOutboundAudio_.filename,
-                    pendingOutboundAudio_.mimeType,
-                    toStringValue(pendingOutboundAudio_.size),
-                }),
-            true);
-        pendingOutboundAudio_.stage = OutboundAudioStage::Chunks;
+    IPAddress address = WiFi.localIP();
+    if (address == IPAddress()) {
         return;
     }
 
-    if (pendingOutboundAudio_.stage == OutboundAudioStage::Chunks) {
-        uint8_t queued = 0;
-        while (pendingOutboundAudio_.offset < pendingOutboundAudio_.size && queued < kMaxAudioBurstFrames) {
-            const size_t chunkSize =
-                std::min(kAudioChunkBytes, pendingOutboundAudio_.size - pendingOutboundAudio_.offset);
-            const std::string encoded =
-                encodeBase64(pendingOutboundAudio_.data + pendingOutboundAudio_.offset, chunkSize);
-            queueFrame(
-                buildFrame(
-                    "AUDIO_CHUNK",
-                    {
-                        pendingOutboundAudio_.streamId,
-                        toStringValue(pendingOutboundAudio_.sequence),
-                        encoded,
-                    }),
-                false,
-                false,
-                true);
-            pendingOutboundAudio_.offset += chunkSize;
-            ++pendingOutboundAudio_.sequence;
-            lastAudioTxMs_ = millis();
-            ++queued;
-        }
-        if (pendingOutboundAudio_.offset < pendingOutboundAudio_.size) {
-            return;
-        }
-        pendingOutboundAudio_.stage = OutboundAudioStage::Finalizing;
-    }
-
-    if (pendingOutboundAudio_.stage == OutboundAudioStage::Finalizing) {
-        queueFrame(
-            buildFrame(
-                "AUDIO_END",
+    queueFrame(
+        buildFrame(
+            kNetworkAudioReadyType,
                 {
-                    pendingOutboundAudio_.streamId,
-                    toStringValue(pendingOutboundAudio_.sequence),
-                }),
-            true);
-        pendingOutboundAudio_.clear();
-        lastAudioTxMs_ = millis();
-    }
+                encodeBase64(address.toString().c_str()),
+                toStringValue(localAudioServerPort_),
+                encodeBase64(wifiSsid_),
+            }),
+        true,
+        true);
 }
 
 void TransportManager::serviceOutboundQueue()
@@ -517,31 +384,16 @@ void TransportManager::serviceOutboundQueue()
         return;
     }
 
-    if (outboundQueue_.empty() && pendingOutboundAudio_.active()) {
-        queueNextOutboundAudioFrame();
-    }
-
     if (outboundQueue_.empty()) {
         return;
     }
 
-    uint8_t burstCount = 0;
-    while (!outboundQueue_.empty()) {
-        OutboundFrame frame = outboundQueue_.front();
-        outboundQueue_.pop_front();
-        sendFrameNow(frame);
-        if (frame.requiresAck) {
-            inflightFrame_ = frame;
-            inflightActive_ = true;
-            return;
-        }
-        if (!frame.isAudioChunk) {
-            return;
-        }
-        ++burstCount;
-        if (burstCount >= kMaxAudioBurstFrames) {
-            return;
-        }
+    OutboundFrame frame = outboundQueue_.front();
+    outboundQueue_.pop_front();
+    sendFrameNow(frame);
+    if (frame.requiresAck) {
+        inflightFrame_ = frame;
+        inflightActive_ = true;
     }
 }
 
@@ -581,7 +433,7 @@ void TransportManager::sendAudio(
 
     size_t offset = 0;
     while (offset < size) {
-        const size_t chunkSize = std::min(kAudioChunkBytes, size - offset);
+        const size_t chunkSize = std::min<size_t>(512, size - offset);
         if (!sendAudioStreamChunk(data + offset, chunkSize)) {
             break;
         }
@@ -596,75 +448,59 @@ bool TransportManager::beginAudioStream(
     uint32_t sampleRate,
     uint8_t channels)
 {
-    if (!bleConnected_ || !sessionReady_ || outboundStreamActive_) {
+    if (!networkAudioReady() || pendingNetworkAudio_.active) {
         return false;
     }
-    outboundStreamAudio_.streamId = nextRequestId();
-    outboundStreamAudio_.filename = filename.empty() ? "audio.raw" : filename;
-    outboundStreamAudio_.mimeType = mimeType;
-    outboundStreamAudio_.sampleRate = sampleRate;
-    outboundStreamAudio_.channels = channels;
-    outboundStreamSequence_ = 0;
-    outboundStreamBytes_ = 0;
-    outboundStreamActive_ = true;
-    queueFrame(
-        buildFrame(
-            "AUDIO_STREAM_BEGIN",
-            {
-                outboundStreamAudio_.streamId,
-                encodeBase64(outboundStreamAudio_.filename),
-                encodeBase64(outboundStreamAudio_.mimeType),
-                toStringValue(sampleRate),
-                toStringValue(channels),
-            }),
-        true);
+
+    pendingNetworkAudio_.metadata.streamId = nextRequestId();
+    pendingNetworkAudio_.metadata.filename = filename.empty() ? "audio.raw" : filename;
+    pendingNetworkAudio_.metadata.mimeType = mimeType;
+    pendingNetworkAudio_.metadata.sampleRate = sampleRate;
+    pendingNetworkAudio_.metadata.channels = channels;
+    pendingNetworkAudio_.sequence = 0;
+    pendingNetworkAudio_.totalBytes = 0;
+    pendingNetworkAudio_.active = true;
+
+    if (!openNetworkAudioClient()) {
+        pendingNetworkAudio_.clear();
+        return false;
+    }
+
+    if (!writeNetworkAudioFrame(NetworkAudioFrameType::Begin, nullptr, 0)) {
+        pendingNetworkAudio_.clear();
+        return false;
+    }
+
     return true;
 }
 
 bool TransportManager::sendAudioStreamChunk(const uint8_t* data, size_t size)
 {
-    if (!outboundStreamActive_ || data == nullptr || size == 0) {
+    if (!pendingNetworkAudio_.active || data == nullptr || size == 0) {
         return false;
     }
     if (!canAcceptAudioStreamChunk()) {
         return false;
     }
-    std::vector<uint8_t> packet(kStreamPacketHeaderSize + size, 0);
-    packet[0] = kStreamPacketMagic0;
-    packet[1] = kStreamPacketMagic1;
-    packet[2] = kStreamPacketVersion;
-    packet[3] = kStreamPacketTypeAudioData;
-    packet[4] = static_cast<uint8_t>((outboundStreamSequence_ >> 8) & 0xFF);
-    packet[5] = static_cast<uint8_t>(outboundStreamSequence_ & 0xFF);
-    packet[6] = static_cast<uint8_t>((size >> 8) & 0xFF);
-    packet[7] = static_cast<uint8_t>(size & 0xFF);
-    memcpy(packet.data() + kStreamPacketHeaderSize, data, size);
-    queueBinaryFrame(packet.data(), packet.size(), false, false, true);
-    ++outboundStreamSequence_;
-    outboundStreamBytes_ += size;
+    if (!writeNetworkAudioFrame(NetworkAudioFrameType::Chunk, data, size)) {
+        pendingNetworkAudio_.clear();
+        return false;
+    }
+    pendingNetworkAudio_.totalBytes += size;
+    ++pendingNetworkAudio_.sequence;
     lastAudioTxMs_ = millis();
     return true;
 }
 
 bool TransportManager::endAudioStream()
 {
-    if (!outboundStreamActive_) {
+    if (!pendingNetworkAudio_.active) {
         return false;
     }
-    queueFrame(
-        buildFrame(
-            "AUDIO_STREAM_END",
-            {
-                outboundStreamAudio_.streamId,
-                toStringValue(outboundStreamBytes_),
-                toStringValue(outboundStreamSequence_),
-            }),
-        true);
-    outboundStreamActive_ = false;
-    outboundStreamSequence_ = 0;
-    outboundStreamBytes_ = 0;
-    outboundStreamAudio_ = StreamAudioMetadata{};
-    return true;
+    const bool ok = writeNetworkAudioFrame(NetworkAudioFrameType::End, nullptr, 0);
+    lastAudioTxMs_ = millis();
+    pendingNetworkAudio_.clear();
+    return ok;
 }
 
 bool TransportManager::popIncoming(std::string& message)
@@ -747,6 +583,70 @@ void TransportManager::setAdvertising(bool enabled)
         advertisingRestartPending_ = false;
         stopAdvertising();
     }
+}
+
+bool TransportManager::configureWifi(const std::string& ssid, const std::string& password)
+{
+    wifiSsid_ = ssid;
+    wifiPassword_ = password;
+    wifiConfigured_ = !wifiSsid_.empty();
+    if (!wifiConfigured_) {
+        audioServerReady_ = false;
+        stopAudioServer();
+        return false;
+    }
+    return WiFi.status() == WL_CONNECTED;
+}
+
+bool TransportManager::ensureWifiConnected()
+{
+    if (!wifiConfigured_ || !wifiAutoConnectEnabled_) {
+        return false;
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        if (!audioServerReady_) {
+            startAudioServer();
+        }
+        return true;
+    }
+
+    const uint32_t now = millis();
+    if (lastWifiConnectAttemptMs_ != 0 && now - lastWifiConnectAttemptMs_ < kWifiReconnectIntervalMs) {
+        return false;
+    }
+
+    lastWifiConnectAttemptMs_ = now;
+    WiFi.disconnect(false, false);
+    WiFi.begin(wifiSsid_.c_str(), wifiPassword_.c_str());
+    return false;
+}
+
+void TransportManager::clearWifiConfiguration()
+{
+    wifiConfigured_ = false;
+    wifiAutoConnectEnabled_ = true;
+    wifiWasConnected_ = false;
+    lastWifiConnectAttemptMs_ = 0;
+    wifiSsid_.clear();
+    wifiPassword_.clear();
+    remoteAudioServerHost_.clear();
+    remoteAudioServerPort_ = 0;
+    audioServerReady_ = false;
+    pendingNetworkAudio_.clear();
+    closeInboundAudioClient();
+    stopAudioServer();
+    WiFi.disconnect(false, false);
+}
+
+void TransportManager::setWifiAutoConnectEnabled(bool enabled)
+{
+    wifiAutoConnectEnabled_ = enabled;
+}
+
+bool TransportManager::wifiAutoConnectEnabled() const
+{
+    return wifiAutoConnectEnabled_;
 }
 
 bool TransportManager::bleEnabled() const
@@ -846,21 +746,53 @@ bool TransportManager::audioRxActive() const
 
 bool TransportManager::audioSendInProgress() const
 {
-    return pendingOutboundAudio_.active();
+    return pendingNetworkAudio_.active;
 }
 
 bool TransportManager::canAcceptAudioStreamChunk() const
 {
-    if (!bleConnected_ || !bleAuthenticated_ || !sessionReady_ || !bleEnabled_) {
-        return false;
-    }
-    size_t queuedAudioFrames = 0;
-    for (const auto& frame : outboundQueue_) {
-        if (frame.isBinary && frame.isAudioChunk) {
-            ++queuedAudioFrames;
-        }
-    }
-    return queuedAudioFrames < kMaxQueuedAudioBinaryFrames;
+    return pendingNetworkAudio_.active;
+}
+
+bool TransportManager::wifiConfigured() const
+{
+    return wifiConfigured_;
+}
+
+bool TransportManager::wifiConnected() const
+{
+    return WiFi.status() == WL_CONNECTED;
+}
+
+const std::string& TransportManager::wifiSsid() const
+{
+    return wifiSsid_;
+}
+
+bool TransportManager::networkAudioReady() const
+{
+    return sessionReady_ && wifiConnected() && !remoteAudioServerHost_.empty() && remoteAudioServerPort_ != 0;
+}
+
+const std::string& TransportManager::networkAudioHost() const
+{
+    return remoteAudioServerHost_;
+}
+
+uint16_t TransportManager::networkAudioPort() const
+{
+    return remoteAudioServerPort_;
+}
+
+NetworkAudioSessionInfo TransportManager::networkAudioInfo() const
+{
+    NetworkAudioSessionInfo info;
+    info.wifiReady = wifiConnected();
+    info.audioReady = networkAudioReady();
+    info.ssid = wifiSsid_;
+    info.host = remoteAudioServerHost_;
+    info.port = remoteAudioServerPort_;
+    return info;
 }
 
 void TransportManager::onBleConnected()
@@ -876,10 +808,12 @@ void TransportManager::onBleConnected()
     inflightActive_ = false;
     controlQueue_.clear();
     outboundQueue_.clear();
-    pendingIncomingAudio_.clear();
-    pendingOutboundAudio_.clear();
     bleRxBuffer_.clear();
     peerId_.clear();
+    remoteAudioServerHost_.clear();
+    remoteAudioServerPort_ = 0;
+    pendingNetworkAudio_.clear();
+    closeInboundAudioClient();
 }
 
 void TransportManager::onBleDisconnected()
@@ -895,10 +829,12 @@ void TransportManager::onBleDisconnected()
     inflightActive_ = false;
     controlQueue_.clear();
     outboundQueue_.clear();
-    pendingIncomingAudio_.clear();
-    pendingOutboundAudio_.clear();
     bleRxBuffer_.clear();
     peerId_.clear();
+    remoteAudioServerHost_.clear();
+    remoteAudioServerPort_ = 0;
+    pendingNetworkAudio_.clear();
+    closeInboundAudioClient();
     if (bleEnabled_ && advertisingEnabled_) {
         advertisingRestartPending_ = true;
         lastAdvertiseAttemptMs_ = millis();
@@ -1025,6 +961,9 @@ void TransportManager::handleHello(const std::vector<std::string>& parts)
     helloQueued_ = false;
     queueAck(parts[1]);
     queueFrame(buildFrame("HELLO_ACK", {peerId_, localPeerId_}), true, true);
+    if (wifiConnected()) {
+        queueNetworkReadyAnnouncement();
+    }
 }
 
 void TransportManager::handleHelloAck(const std::vector<std::string>& parts)
@@ -1036,6 +975,9 @@ void TransportManager::handleHelloAck(const std::vector<std::string>& parts)
     helloQueued_ = false;
     peerId_ = parts[3];
     queueAck(parts[1]);
+    if (wifiConnected()) {
+        queueNetworkReadyAnnouncement();
+    }
 }
 
 void TransportManager::handleAck(const std::vector<std::string>& parts)
@@ -1055,6 +997,7 @@ void TransportManager::handleTextRequest(const std::vector<std::string>& parts)
     const std::string text = decodeBase64ToString(parts[4]);
     enqueueLine(text);
     queueAck(parts[1]);
+    (void)requestId;
 }
 
 void TransportManager::handleTextResponse(const std::vector<std::string>& parts)
@@ -1067,104 +1010,24 @@ void TransportManager::handleTextResponse(const std::vector<std::string>& parts)
     queueAck(parts[1]);
 }
 
-void TransportManager::handleAudioBegin(const std::vector<std::string>& parts)
-{
-    if (parts.size() < 7) {
-        return;
-    }
-    PendingIncomingAudio pending;
-    pending.streamId = parts[3];
-    pending.filename = decodeBase64ToString(parts[4]);
-    pending.mimeType = decodeBase64ToString(parts[5]);
-    pending.expectedSize = static_cast<size_t>(strtoul(parts[6].c_str(), nullptr, 10));
-    pending.nextSequence = 0;
-    pendingIncomingAudio_[pending.streamId] = std::move(pending);
-    queueAck(parts[1]);
-}
-
-void TransportManager::handleAudioChunk(const std::vector<std::string>& parts)
+void TransportManager::handleNetAudioReady(const std::vector<std::string>& parts)
 {
     if (parts.size() < 6) {
         return;
     }
-    auto it = pendingIncomingAudio_.find(parts[3]);
-    if (it == pendingIncomingAudio_.end()) {
+    if (WiFi.status() != WL_CONNECTED) {
+        queueAck(parts[1]);
         return;
     }
 
-    const uint32_t sequence = static_cast<uint32_t>(strtoul(parts[4].c_str(), nullptr, 10));
-    if (sequence != it->second.nextSequence) {
-        return;
-    }
-    std::vector<uint8_t> bytes = decodeBase64ToBytes(parts[5]);
-    it->second.data.insert(it->second.data.end(), bytes.begin(), bytes.end());
-    ++it->second.nextSequence;
-}
-
-void TransportManager::handleAudioEnd(const std::vector<std::string>& parts)
-{
-    if (parts.size() < 5) {
-        return;
-    }
-    auto it = pendingIncomingAudio_.find(parts[3]);
-    if (it == pendingIncomingAudio_.end()) {
+    const std::string host = decodeBase64ToString(parts[3]);
+    uint16_t port = 0;
+    if (!parsePortValue(parts[4], port)) {
         return;
     }
 
-    ReceivedAudioMessage message;
-    message.streamId = it->second.streamId;
-    message.filename = it->second.filename;
-    message.mimeType = it->second.mimeType;
-    message.data = std::move(it->second.data);
-    if (it->second.expectedSize != 0 && message.data.size() > it->second.expectedSize) {
-        message.data.resize(it->second.expectedSize);
-    }
-    message.receivedAtMs = millis();
-    lastAudioRxMs_ = message.receivedAtMs;
-    pendingIncomingAudio_.erase(it);
-    enqueueAudio(std::move(message));
-    queueAck(parts[1]);
-}
-
-void TransportManager::handleAudioStreamBegin(const std::vector<std::string>& parts)
-{
-    if (parts.size() < 8) {
-        return;
-    }
-    PendingIncomingAudio pending;
-    pending.streamId = parts[3];
-    pending.filename = decodeBase64ToString(parts[4]);
-    pending.mimeType = decodeBase64ToString(parts[5]);
-    pending.expectedSize = 0;
-    pending.nextSequence = 0;
-    pending.streamMode = true;
-    pendingIncomingAudio_[pending.streamId] = std::move(pending);
-    queueAck(parts[1]);
-}
-
-void TransportManager::handleAudioStreamEnd(const std::vector<std::string>& parts)
-{
-    if (parts.size() < 6) {
-        return;
-    }
-    auto it = pendingIncomingAudio_.find(parts[3]);
-    if (it == pendingIncomingAudio_.end()) {
-        return;
-    }
-
-    const size_t expectedSize = static_cast<size_t>(strtoul(parts[4].c_str(), nullptr, 10));
-    ReceivedAudioMessage message;
-    message.streamId = it->second.streamId;
-    message.filename = it->second.filename;
-    message.mimeType = it->second.mimeType;
-    message.data = std::move(it->second.data);
-    if (expectedSize != 0 && message.data.size() > expectedSize) {
-        message.data.resize(expectedSize);
-    }
-    message.receivedAtMs = millis();
-    lastAudioRxMs_ = message.receivedAtMs;
-    pendingIncomingAudio_.erase(it);
-    enqueueAudio(std::move(message));
+    remoteAudioServerHost_ = host;
+    remoteAudioServerPort_ = port;
     queueAck(parts[1]);
 }
 
@@ -1177,6 +1040,210 @@ void TransportManager::queueTextRequest(const std::string& text)
 void TransportManager::queueTextResponse(const std::string& requestId, const std::string& text)
 {
     queueFrame(buildFrame("TEXT_RESP", {requestId, encodeBase64(text)}), true);
+}
+
+void TransportManager::startAudioServer()
+{
+    if (audioServerReady_) {
+        return;
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+        return;
+    }
+    if (localAudioServerPort_ == 0) {
+        localAudioServerPort_ = kDefaultAudioPort;
+    }
+    audioServer_ = WiFiServer(localAudioServerPort_);
+    audioServer_.begin();
+    audioServer_.setNoDelay(true);
+    audioServerReady_ = true;
+}
+
+void TransportManager::stopAudioServer()
+{
+    if (audioServerReady_) {
+        audioServer_.stop();
+    }
+    audioServerReady_ = false;
+}
+
+bool TransportManager::openNetworkAudioClient()
+{
+    if (remoteAudioServerHost_.empty() || remoteAudioServerPort_ == 0) {
+        return false;
+    }
+    if (pendingNetworkAudio_.client.connected()) {
+        return true;
+    }
+    pendingNetworkAudio_.client.setNoDelay(true);
+    if (!pendingNetworkAudio_.client.connect(remoteAudioServerHost_.c_str(), remoteAudioServerPort_)) {
+        return false;
+    }
+    return true;
+}
+
+bool TransportManager::writeNetworkAudioFrame(NetworkAudioFrameType type, const uint8_t* payload, size_t size)
+{
+    if (!pendingNetworkAudio_.client.connected()) {
+        return false;
+    }
+
+    uint8_t header[kNetworkFrameHeaderSize] = {0};
+    header[0] = 0xCA;
+    header[1] = 0xA2;
+    header[2] = 0x01;
+    header[3] = static_cast<uint8_t>(type);
+    header[4] = static_cast<uint8_t>((pendingNetworkAudio_.sequence >> 24) & 0xFF);
+    header[5] = static_cast<uint8_t>((pendingNetworkAudio_.sequence >> 16) & 0xFF);
+    header[6] = static_cast<uint8_t>((pendingNetworkAudio_.sequence >> 8) & 0xFF);
+    header[7] = static_cast<uint8_t>(pendingNetworkAudio_.sequence & 0xFF);
+    header[8] = static_cast<uint8_t>((size >> 24) & 0xFF);
+    header[9] = static_cast<uint8_t>((size >> 16) & 0xFF);
+    header[10] = static_cast<uint8_t>((size >> 8) & 0xFF);
+    header[11] = static_cast<uint8_t>(size & 0xFF);
+    header[12] = static_cast<uint8_t>((pendingNetworkAudio_.metadata.sampleRate >> 24) & 0xFF);
+    header[13] = static_cast<uint8_t>((pendingNetworkAudio_.metadata.sampleRate >> 16) & 0xFF);
+    header[14] = static_cast<uint8_t>((pendingNetworkAudio_.metadata.sampleRate >> 8) & 0xFF);
+    header[15] = static_cast<uint8_t>(pendingNetworkAudio_.metadata.sampleRate & 0xFF);
+    header[16] = pendingNetworkAudio_.metadata.channels;
+
+    if (pendingNetworkAudio_.client.write(header, sizeof(header)) != sizeof(header)) {
+        return false;
+    }
+
+    if (size > 0 && payload != nullptr) {
+        if (pendingNetworkAudio_.client.write(payload, size) != size) {
+            return false;
+        }
+    }
+    pendingNetworkAudio_.client.flush();
+    return true;
+}
+
+void TransportManager::acceptInboundAudioClient()
+{
+    if (!audioServerReady_) {
+        return;
+    }
+    if (inboundAudioClient_.connected()) {
+        return;
+    }
+    WiFiClient client = audioServer_.available();
+    if (!client) {
+        return;
+    }
+    client.setNoDelay(true);
+    inboundAudioClient_ = client;
+    inboundAudioBuffer_.clear();
+}
+
+void TransportManager::processInboundAudioBytes()
+{
+    if (!inboundAudioClient_.connected()) {
+        return;
+    }
+
+    while (inboundAudioClient_.available() > 0) {
+        inboundAudioBuffer_.push_back(static_cast<uint8_t>(inboundAudioClient_.read()));
+    }
+
+    while (inboundAudioBuffer_.size() >= kNetworkFrameHeaderSize) {
+        if (inboundAudioBuffer_[0] != 0xCA || inboundAudioBuffer_[1] != 0xA2) {
+            inboundAudioBuffer_.erase(inboundAudioBuffer_.begin());
+            continue;
+        }
+
+        const NetworkAudioFrameType type = static_cast<NetworkAudioFrameType>(inboundAudioBuffer_[3]);
+        const size_t payloadSize = (static_cast<size_t>(inboundAudioBuffer_[8]) << 24) |
+                                   (static_cast<size_t>(inboundAudioBuffer_[9]) << 16) |
+                                   (static_cast<size_t>(inboundAudioBuffer_[10]) << 8) |
+                                   static_cast<size_t>(inboundAudioBuffer_[11]);
+        if (inboundAudioBuffer_.size() < kNetworkFrameHeaderSize + payloadSize) {
+            break;
+        }
+
+        std::vector<uint8_t> payload(payloadSize);
+        if (payloadSize > 0) {
+            memcpy(
+                payload.data(),
+                inboundAudioBuffer_.data() + kNetworkFrameHeaderSize,
+                payloadSize);
+        }
+        inboundAudioBuffer_.erase(
+            inboundAudioBuffer_.begin(),
+            inboundAudioBuffer_.begin() + static_cast<long>(kNetworkFrameHeaderSize + payloadSize));
+        handleInboundAudioFrame(type, payload.data(), payload.size());
+    }
+
+    if (!inboundAudioClient_.connected()) {
+        closeInboundAudioClient();
+    }
+}
+
+void TransportManager::handleInboundAudioFrame(NetworkAudioFrameType type, const uint8_t* payload, size_t size)
+{
+    static ReceivedAudioMessage pendingMessage;
+    static bool pendingActive = false;
+
+    if (type == NetworkAudioFrameType::Begin) {
+        pendingMessage = ReceivedAudioMessage{};
+        pendingMessage.streamId = nextRequestId();
+        pendingMessage.filename = "net-audio.ulaw";
+        pendingMessage.mimeType = "audio/g711-ulaw;rate=8000;channels=1";
+        pendingActive = true;
+        return;
+    }
+
+    if (!pendingActive) {
+        return;
+    }
+
+    if (type == NetworkAudioFrameType::Chunk && payload != nullptr && size > 0) {
+        pendingMessage.data.insert(pendingMessage.data.end(), payload, payload + size);
+        lastAudioRxMs_ = millis();
+        return;
+    }
+
+    if (type == NetworkAudioFrameType::End) {
+        pendingMessage.receivedAtMs = millis();
+        lastAudioRxMs_ = pendingMessage.receivedAtMs;
+        enqueueAudio(std::move(pendingMessage));
+        pendingMessage = ReceivedAudioMessage{};
+        pendingMessage.data.shrink_to_fit();
+        pendingActive = false;
+    }
+}
+
+void TransportManager::closeInboundAudioClient()
+{
+    if (inboundAudioClient_.connected()) {
+        inboundAudioClient_.stop();
+    }
+    inboundAudioBuffer_.clear();
+    inboundAudioBuffer_.shrink_to_fit();
+}
+
+void TransportManager::serviceNetworkAudio()
+{
+    if (wifiConfigured_ && wifiAutoConnectEnabled_) {
+        ensureWifiConnected();
+    }
+    const wl_status_t wifiStatus = WiFi.status();
+    if (wifiStatus == WL_CONNECTED && !wifiWasConnected_) {
+        startAudioServer();
+        if (sessionReady_) {
+            queueNetworkReadyAnnouncement();
+        }
+    } else if (wifiStatus != WL_CONNECTED && wifiWasConnected_) {
+        stopAudioServer();
+        remoteAudioServerHost_.clear();
+        remoteAudioServerPort_ = 0;
+        pendingNetworkAudio_.clear();
+        closeInboundAudioClient();
+    }
+    wifiWasConnected_ = (wifiStatus == WL_CONNECTED);
+    acceptInboundAudioClient();
+    processInboundAudioBytes();
 }
 
 void TransportManager::update()
@@ -1211,5 +1278,6 @@ void TransportManager::update()
     }
 
     serviceOutboundQueue();
+    serviceNetworkAudio();
     bleWasConnected_ = bleConnected_;
 }

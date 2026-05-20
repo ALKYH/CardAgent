@@ -1,6 +1,6 @@
 param(
     [string]$Workspace = "e:\Projects\CardAgent",
-    [ValidateSet("runtime", "asr", "tts", "ble-echo", "ble-asr-sim", "ble-asr-bridge")]
+    [ValidateSet("runtime", "asr", "tts", "ble-echo", "ble-voice-bridge", "ble-handshake-test")]
     [string]$Service = "runtime",
     [switch]$Interactive,
     [string]$Prompt,
@@ -101,28 +101,37 @@ switch ($Service) {
             $argsList += @("--runtime-seconds", "$RuntimeSeconds")
         }
     }
-    "ble-asr-sim" {
-        if (-not $AudioPath) {
-            throw "Service 'ble-asr-sim' requires -AudioPath."
-        }
-        $argsList += @("-m", "runtime.host.bridge.ble_speech", $AudioPath)
-        if ($Language) {
-            $argsList += @("--language", $Language)
-        }
-        if ($Model) {
-            $argsList += @("--model", $Model)
-        }
-    }
-    "ble-asr-bridge" {
-        $argsList += @("-m", "runtime.host.bridge.ble_asr_bridge", "--name", $DeviceName, "--scan-timeout", "$ScanTimeout")
+    "ble-voice-bridge" {
+        $argsList += @("-m", "runtime.host.bridge.ble_voice_bridge", "--name", $DeviceName, "--scan-timeout", "$ScanTimeout")
         if ($DeviceAddress) {
             $argsList += @("--address", $DeviceAddress)
+        }
+        if ($AudioPath) {
+            $argsList += @("--audio-path", $AudioPath)
         }
         if ($RuntimeSeconds -gt 0) {
             $argsList += @("--runtime-seconds", "$RuntimeSeconds")
         }
+        if ($Prompt) {
+            $argsList += @("--prompt", $Prompt)
+        }
+        if ($Language) {
+            $argsList += @("--language", $Language)
+        }
         if ($Model) {
-            $argsList += @("--model", $Model)
+            $argsList += @("--asr-model", $Model, "--tts-model", $Model)
+        }
+        if ($Voice) {
+            $argsList += @("--voice", $Voice)
+        }
+    }
+    "ble-handshake-test" {
+        $argsList += @("-m", "runtime.host.bridge.ble_handshake_test", "--name", $DeviceName, "--scan-timeout", "$ScanTimeout")
+        if ($DeviceAddress) {
+            $argsList += @("--address", $DeviceAddress)
+        }
+        if ($Prompt) {
+            $argsList += @("--text", $Prompt)
         }
     }
 }

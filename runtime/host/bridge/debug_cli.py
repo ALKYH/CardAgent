@@ -22,7 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--service",
-        choices=["runtime", "asr", "tts", "ble-handshake-test", "ble-echo", "ble-voice-bridge", "ble-asr-sim", "ble-asr-bridge"],
+        choices=["runtime", "asr", "tts", "ble-handshake-test", "ble-echo", "ble-voice-bridge"],
         default="runtime",
         help="Which service to start.",
     )
@@ -47,7 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Runtime prompt rewrite mode.",
     )
     parser.add_argument("--audio-path", type=Path, default=None, help="Audio file for ASR/simulation.")
-    parser.add_argument("--tts-text", type=str, default=None, help="Text to synthesize and send over BLE voice bridge.")
+    parser.add_argument("--tts-text", type=str, default=None, help="Text to synthesize and send over the network voice bridge.")
     parser.add_argument(
         "--text",
         type=str,
@@ -166,30 +166,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.list_devices:
             ble_args.append("--list-devices")
         return ble_handshake_main(ble_args)
-
-    if args.service == "ble-asr-sim":
-        if args.audio_path is None:
-            raise SystemExit("Service 'ble-asr-sim' requires --audio-path.")
-        from runtime.host.bridge.ble_speech import main as ble_sim_main
-
-        ble_args = [str(args.audio_path.expanduser().resolve())]
-        if args.language:
-            ble_args.extend(["--language", args.language])
-        if args.model:
-            ble_args.extend(["--model", args.model])
-        return ble_sim_main(ble_args)
-
-    if args.service == "ble-asr-bridge":
-        from runtime.host.bridge.ble_asr_bridge import main as ble_asr_bridge_main
-
-        ble_args = ["--name", args.device_name, "--scan-timeout", str(args.scan_timeout)]
-        if args.device_address:
-            ble_args.extend(["--address", args.device_address])
-        if args.runtime_seconds > 0:
-            ble_args.extend(["--runtime-seconds", str(args.runtime_seconds)])
-        if args.model:
-            ble_args.extend(["--model", args.model])
-        return ble_asr_bridge_main(ble_args)
 
     raise SystemExit(f"Unsupported service: {args.service}")
 

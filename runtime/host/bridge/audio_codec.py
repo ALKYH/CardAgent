@@ -1,4 +1,4 @@
-"""Audio conversion helpers for the lightweight BLE voice transport."""
+"""Audio conversion helpers for CardAgent voice transport."""
 
 from __future__ import annotations
 
@@ -19,24 +19,24 @@ ULAW_CLIP = 32635
 
 
 @dataclass(slots=True)
-class PreparedBleAudio:
+class PreparedAudio:
     payload: bytes
     filename: str
     mime_type: str
 
 
-def load_audio_for_ble(audio_path: Path) -> PreparedBleAudio:
+def load_audio_for_transport(audio_path: Path) -> PreparedAudio:
     resolved = audio_path.expanduser().resolve()
     suffix = resolved.suffix.lower()
 
     if suffix in {".ulaw", ".mulaw", ".g711", ".g711u"}:
         payload = resolved.read_bytes()
-        return PreparedBleAudio(payload=payload, filename=resolved.stem + ".ulaw", mime_type=ULAW_MIME_TYPE)
+        return PreparedAudio(payload=payload, filename=resolved.stem + ".ulaw", mime_type=ULAW_MIME_TYPE)
 
     if suffix in {".pcm", ".raw"}:
         payload = resolved.read_bytes()
         pcm16 = ensure_aligned_pcm16(payload)
-        return PreparedBleAudio(
+        return PreparedAudio(
             payload=pcm16_bytes_to_ulaw(pcm16),
             filename=resolved.stem + ".ulaw",
             mime_type=ULAW_MIME_TYPE,
@@ -44,7 +44,7 @@ def load_audio_for_ble(audio_path: Path) -> PreparedBleAudio:
 
     if suffix == ".wav":
         pcm16 = read_wav_as_pcm16(resolved)
-        return PreparedBleAudio(
+        return PreparedAudio(
             payload=pcm16_bytes_to_ulaw(pcm16),
             filename=resolved.stem + ".ulaw",
             mime_type=ULAW_MIME_TYPE,
@@ -53,7 +53,7 @@ def load_audio_for_ble(audio_path: Path) -> PreparedBleAudio:
     raise ValueError(f"Unsupported audio file type: {resolved.suffix or '(no extension)'}")
 
 
-def decode_ble_audio_to_wav_bytes(payload: bytes, mime_type: str) -> bytes:
+def decode_transport_audio_to_wav_bytes(payload: bytes, mime_type: str) -> bytes:
     normalized = mime_type.strip().lower()
     if normalized.startswith("audio/g711-ulaw") or normalized.startswith("audio/basic"):
         pcm16 = ulaw_bytes_to_pcm16(payload)
@@ -63,7 +63,15 @@ def decode_ble_audio_to_wav_bytes(payload: bytes, mime_type: str) -> bytes:
         pcm16 = ensure_aligned_pcm16(payload)
         return wrap_pcm16_as_wav_bytes(pcm16)
 
-    raise ValueError(f"Unsupported BLE audio mime type: {mime_type}")
+    raise ValueError(f"Unsupported transport audio mime type: {mime_type}")
+
+
+def load_audio_for_ble(audio_path: Path) -> PreparedAudio:
+    return load_audio_for_transport(audio_path)
+
+
+def decode_ble_audio_to_wav_bytes(payload: bytes, mime_type: str) -> bytes:
+    return decode_transport_audio_to_wav_bytes(payload, mime_type)
 
 
 def read_wav_as_pcm16(audio_path: Path) -> bytes:

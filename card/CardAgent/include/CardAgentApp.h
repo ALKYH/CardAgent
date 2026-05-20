@@ -61,10 +61,14 @@ private:
     int blePageIndex_               = 0;
     int wifiPageIndex_              = 0;
     int displayPageIndex_           = 0;
+    int aboutScrollIndex_           = 0;
 
     std::vector<WifiNetworkInfo> wifiNetworks_;
     std::string statusText_;
     uint32_t statusUntilMs_         = 0;
+    std::string wifiPasswordDraft_;
+    bool wifiNetworkPopupVisible_   = false;
+    int wifiNetworkPopupIndex_      = 0;
     SmoothValue pageOffset_;
     SmoothValue monitorCursor_;
     SmoothValue fileCursor_;
@@ -85,6 +89,11 @@ private:
     std::vector<std::string> textViewerLines_;
     int textViewerScrollIndex_      = 0;
     SmoothValue textViewerScroll_;
+    SmoothValue settingsMenuScroll_;
+    SmoothValue blePageScroll_;
+    SmoothValue wifiPageScroll_;
+    SmoothValue displayPageScroll_;
+    SmoothValue aboutScroll_;
     static constexpr size_t kPttSampleRate = 8000;
     static constexpr size_t kPttChunkSamples = 160;
     static constexpr size_t kPttMaxSeconds = 4;
@@ -99,6 +108,7 @@ private:
     bool speakerReady_              = false;
     bool playingIncomingAudio_      = false;
     uint32_t lastPairingHintMs_     = 0;
+    bool wifiRuntimeReady_          = false;
 
     void createCanvas();
     void beginBootSequence();
@@ -110,7 +120,11 @@ private:
     void appendChat(const std::string& text, bool outgoing);
     void submitInput();
     void popUtf8(std::string& text);
+    fs::FS* settingsStorage();
     void scanWifiNetworks();
+    void openWifiNetworkPopup();
+    void closeWifiNetworkPopup();
+    void selectWifiNetwork(int networkIndex);
     void mountSdCard();
     void refreshFileEntries();
     void openSelectedFileEntry();
@@ -124,6 +138,8 @@ private:
     void beginPtt();
     void continuePttCapture();
     void endPttAndSend();
+    void releasePttBuffers();
+    void playSystemToneStep(uint16_t frequency, uint16_t durationMs, uint16_t pauseMs = 0, bool stopAfter = true);
     void playPttSentTone();
     void playPttReceiveTone();
     void playIncomingAudio();
@@ -154,10 +170,11 @@ private:
     void drawWifiSettings();
     void drawDisplaySettings();
     void drawAboutScreen();
+    void drawWifiNetworkPopup();
 
     void drawPageFrame(const char* title, const char* hint = nullptr);
     void drawStatusBar();
-    void drawSelectableRow(int y, const std::string& label, const std::string& value, bool selected);
+    void drawSelectableRow(int y, const std::string& label, const std::string& value, bool selected, uint32_t now = 0);
     void drawHomeOverlayHint();
     void drawScrollableTextBlock(
         int x,
@@ -168,6 +185,9 @@ private:
         const MarqueeText& marquee,
         uint16_t color,
         uint16_t bg);
+    void syncSelectionScroll(int selectionIndex, int itemCount, int visibleRows, SmoothValue& scroll, bool immediate = false);
+    int scrollWindowStart(int scrollIndex, int itemCount, int visibleRows) const;
+    void updateScrollOnlyPage(const FrameInput& input, int itemCount, int visibleRows, int& scrollIndex, SmoothValue& scroll);
 
     std::string statusFooterText(const char* hint) const;
     std::string wifiAuthLabel(uint8_t authMode) const;
