@@ -5,6 +5,7 @@
 #include <esp_heap_caps.h>
 #include <esp_wifi.h>
 
+#include <new>
 #include <cstdio>
 
 namespace {
@@ -15,6 +16,7 @@ constexpr const char* kPttMimeTypePcm16 = "audio/pcm-s16le";
 constexpr int kPageListVisibleRows   = 4;
 constexpr int kTextViewerVisibleRows = 4;
 constexpr int kAboutVisibleRows      = 4;
+constexpr uint32_t kPttBufferRetryIntervalMs = 2000;
 
 constexpr int kSdSpiSckPin  = 40;
 constexpr int kSdSpiMisoPin = 39;
@@ -205,8 +207,51 @@ void CardAgentApp::setupAudioStack()
 void CardAgentApp::releasePttBuffers()
 {
     pttBuffer_.reset();
-    pttEncodedBuffer_.clear();
-    pttEncodedBuffer_.shrink_to_fit();
+}
+
+bool CardAgentApp::ensurePttBuffersAllocated(bool reportFailure)
+{
+    if (pttBuffer_ == nullptr) {
+        pttBuffer_.reset(new (std::nothrow) int16_t[kPttBufferSamples]);
+    }
+    if (pttBuffer_ == nullptr) {
+        if (reportFailure) {
+            setStatus("PTT 缓冲申请失败", 1200);
+        }
+        return false;
+    }
+
+    return true;
+}
+
+void CardAgentApp::updatePttBuffers()
+{
+    if (pttActive_ || playingIncomingAudio_) {
+        return;
+    }
+
+    if (transport_.networkAudioReady()) {
+        if (pttBuffer_ != nullptr) {
+            return;
+        }
+        const uint32_t now = millis();
+        if (lastPttBufferAttemptMs_ != 0 && now - lastPttBufferAttemptMs_ < kPttBufferRetryIntervalMs) {
+            return;
+        }
+        lastPttBufferAttemptMs_ = now;
+        if (ensurePttBuffersAllocated(false)) {
+            Serial.printf(
+                "[PTT] buffers ready heap=%u largest=%u\n",
+                static_cast<unsigned>(ESP.getFreeHeap()),
+                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        }
+        return;
+    }
+
+    if (pttBuffer_ != nullptr) {
+        releasePttBuffers();
+    }
+    lastPttBufferAttemptMs_ = 0;
 }
 
 void CardAgentApp::ensureMicReady()
@@ -247,15 +292,8 @@ void CardAgentApp::beginPtt()
         setStatus("网络语音链路未就绪", 1100);
         return;
     }
-    if (pttBuffer_ == nullptr) {
-        pttBuffer_.reset(new int16_t[kPttBufferSamples]);
-        if (pttBuffer_ == nullptr) {
-            setStatus("PTT 缓冲申请失败", 1000);
-            return;
-        }
-    }
-    if (pttEncodedBuffer_.capacity() < kPttBufferSamples) {
-        pttEncodedBuffer_.reserve(kPttBufferSamples);
+    if (!ensurePttBuffersAllocated(true)) {
+        return;
     }
     ensureMicReady();
     if (!micReady_ || !M5Cardputer.Mic.isEnabled()) {
@@ -263,7 +301,6 @@ void CardAgentApp::beginPtt()
         return;
     }
     pttSamplesCaptured_ = 0;
-    pttEncodedBuffer_.clear();
     if (!transport_.beginAudioStream("ptt.ulaw", kPttMimeTypeMuLaw, kPttSampleRate, 1)) {
         setStatus("语音流初始化失败", 1000);
         return;
@@ -288,11 +325,10 @@ void CardAgentApp::continuePttCapture()
     const size_t remaining = kPttBufferSamples - pttSamplesCaptured_;
     const size_t chunk = std::min(kPttChunkSamples, remaining);
     if (M5Cardputer.Mic.record(pttBuffer_.get() + pttSamplesCaptured_, chunk, kPttSampleRate)) {
-        pttEncodedBuffer_.assign(chunk, 0);
         for (size_t i = 0; i < chunk; ++i) {
             pttEncodedBuffer_[i] = pcm16ToMuLawSample(pttBuffer_[pttSamplesCaptured_ + i]);
         }
-        if (transport_.sendAudioStreamChunk(pttEncodedBuffer_.data(), pttEncodedBuffer_.size())) {
+        if (transport_.sendAudioStreamChunk(pttEncodedBuffer_.data(), chunk)) {
             pttSamplesCaptured_ += chunk;
         }
     } else if (!M5Cardputer.Mic.isEnabled()) {
@@ -387,7 +423,6 @@ void CardAgentApp::endPttAndSend()
     transport_.endAudioStream();
     setStatus("PTT 已发送", 900);
     playPttSentTone();
-    releasePttBuffers();
     ensureMicReady();
 }
 
@@ -1897,6 +1932,7 @@ void CardAgentApp::loop()
     transport_.update();
     pollIncomingMessages();
     playIncomingAudio();
+    updatePttBuffers();
     updatePtt();
 
     const uint32_t now = millis();

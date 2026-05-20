@@ -10,6 +10,7 @@
 
 #include <FS.h>
 #include <SD.h>
+#include <array>
 #include <memory>
 #include <deque>
 #include <string>
@@ -99,7 +100,7 @@ private:
     static constexpr size_t kPttMaxSeconds = 4;
     static constexpr size_t kPttBufferSamples = kPttSampleRate * kPttMaxSeconds;
     std::unique_ptr<int16_t[]> pttBuffer_;
-    std::vector<uint8_t> pttEncodedBuffer_;
+    std::array<uint8_t, kPttChunkSamples> pttEncodedBuffer_{};
     size_t pttSamplesCaptured_      = 0;
     size_t pttFlushChunkSamples_    = 160;
     bool pttActive_                 = false;
@@ -109,6 +110,7 @@ private:
     bool playingIncomingAudio_      = false;
     uint32_t lastPairingHintMs_     = 0;
     bool wifiRuntimeReady_          = false;
+    uint32_t lastPttBufferAttemptMs_ = 0;
 
     void createCanvas();
     void beginBootSequence();
@@ -139,6 +141,8 @@ private:
     void continuePttCapture();
     void endPttAndSend();
     void releasePttBuffers();
+    bool ensurePttBuffersAllocated(bool reportFailure);
+    void updatePttBuffers();
     void playSystemToneStep(uint16_t frequency, uint16_t durationMs, uint16_t pauseMs = 0, bool stopAfter = true);
     void playPttSentTone();
     void playPttReceiveTone();
